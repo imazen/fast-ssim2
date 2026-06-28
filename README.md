@@ -1,12 +1,12 @@
-# fast-ssim2 [![CI](https://img.shields.io/github/actions/workflow/status/imazen/fast-ssim2/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imazen/fast-ssim2/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/fast-ssim2?style=flat-square)](https://crates.io/crates/fast-ssim2) [![lib.rs](https://img.shields.io/crates/v/fast-ssim2?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/fast-ssim2) [![docs.rs](https://img.shields.io/docsrs/fast-ssim2?style=flat-square)](https://docs.rs/fast-ssim2) [![codecov](https://img.shields.io/codecov/c/github/imazen/fast-ssim2?style=flat-square)](https://codecov.io/gh/imazen/fast-ssim2) [![MSRV](https://img.shields.io/badge/MSRV-1.89-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field) [![license](https://img.shields.io/crates/l/fast-ssim2?style=flat-square)](https://github.com/imazen/fast-ssim2#license)
+# fast-ssim2 [![CI](https://img.shields.io/github/actions/workflow/status/imazen/fast-ssim2/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/fast-ssim2/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/fast-ssim2?style=flat-square)](https://crates.io/crates/fast-ssim2) [![lib.rs](https://img.shields.io/crates/v/fast-ssim2?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/fast-ssim2) [![docs.rs](https://img.shields.io/docsrs/fast-ssim2?style=flat-square)](https://docs.rs/fast-ssim2) [![MSRV](https://img.shields.io/badge/MSRV-1.89-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field) [![license](https://img.shields.io/crates/l/fast-ssim2?style=flat-square)](#license)
 
-Fast SIMD-accelerated Rust implementation of [SSIMULACRA2](https://github.com/cloudinary/ssimulacra2), a perceptual image quality metric.
+fast-ssim2 is a SIMD-accelerated Rust implementation of [SSIMULACRA2](https://github.com/cloudinary/ssimulacra2), the perceptual image-quality metric developed by Cloudinary and shipped in [libjxl](https://github.com/libjxl/libjxl). It scores a distorted image against a reference on a fixed 0–100 scale. Pure Rust, `#![forbid(unsafe_code)]`, with runtime CPU dispatch (AVX2+FMA on x86-64, NEON on aarch64, SIMD128 on wasm32, scalar elsewhere) via [archmage](https://crates.io/crates/archmage) — no C, no build-time ISA flags. Beyond the one-shot call it offers a precomputed-reference batch path, a bounded-memory strip path for very large images, and cooperative cancellation for servers.
 
 ## Quick Start
 
 ```toml
 [dependencies]
-fast-ssim2 = { version = "0.8", features = ["imgref"] }
+fast-ssim2 = { version = "0.8.2", features = ["imgref"] }
 imgref = "1.12"   # for ImgVec/ImgRef — the input container fast-ssim2 takes
 ```
 
@@ -108,6 +108,19 @@ let reference = Ssimulacra2Reference::new(source.as_ref())?;
 
 for distorted in compressed_variants {
     let score = reference.compare(distorted.as_ref())?;
+}
+```
+
+For tight loops (encoder RD search, picker training), reuse a
+[`CompareContext`](https://docs.rs/fast-ssim2/latest/fast_ssim2/struct.CompareContext.html)
+so each call after the first allocates nothing:
+
+```rust
+let reference = Ssimulacra2Reference::new(source.as_ref())?;
+let mut ctx = reference.compare_context();
+
+for distorted in compressed_variants {
+    let score = reference.compare_with(&mut ctx, distorted.as_ref())?;
 }
 ```
 
@@ -222,24 +235,55 @@ for tiny inputs.
 |---------|---------|-------------|
 | `imgref` | No | Support for `imgref` image types |
 | `rayon` | No | Parallel computation |
-| `hdr-pu` | No | Experimental: HDR scoring via the PU21 (banding_glare) encoding; input is absolute-luminance linear RGB in cd/m² |
+| `hdr-pu` | No | Experimental: HDR scoring via the PU21 (banding_glare) encoding; input is absolute-luminance linear RGB in cd/m² (`compute_ssimulacra2_pu_nits`) |
 
 SIMD is always available — runtime CPU detection via [archmage](https://crates.io/crates/archmage) selects the best backend automatically (AVX2+FMA on x86_64, NEON on aarch64, SIMD128 on wasm32, scalar fallback elsewhere).
 
-## Performance
+## Benchmarks
 
-Benchmarked on AMD Ryzen 9 7950X (x86_64, AVX2+FMA), full SSIMULACRA2 computation vs upstream [ssimulacra2](https://crates.io/crates/ssimulacra2) crate:
+fast-ssim2 picks its SIMD backend at runtime (no `-C target-cpu=native`
+needed — that is what ships). On an AMD Ryzen 9 7950X the SIMD path runs the
+full metric about **3.5× faster than fast-ssim2's own scalar path**, and the
+recursive-Gaussian blur — the dominant kernel — about **7×** faster; on an
+Ampere Altra (Neoverse-N1) the full-metric SIMD speedup is ~1.2×. The batch
+[`compare_with`](#batch-comparisons) path is a further ~1.1–1.25× over
+`compare()` by reusing working buffers.
 
-| Resolution | ssimulacra2 (scalar) | fast-ssim2 (SIMD) | Speedup |
-|------------|---------------------|-------------------|---------|
-| 320x240 | 139ms | 8.7ms | **16x** |
-| 1920x1080 | 1,006ms | 316ms | **3.2x** |
-| 3840x2160 | 3,615ms | 1,317ms | **2.7x** |
+Reproduce on your own hardware:
 
-Run your own benchmarks:
 ```bash
-cargo bench -p fast-ssim2
+cargo bench -p fast-ssim2                      # self timings, 320×240 … 4K
+cargo run --release --example benchmark_simd   # scalar vs SIMD, per kernel
 ```
+
+Full methodology, environment, the pinned competitor version, and the committed
+result files: **[benchmarks/README.md](https://github.com/imazen/fast-ssim2/blob/main/benchmarks/README.md)**.
+
+<!-- crates.io:skip-start -->
+Measured on a Ryzen 9 7950X (Rust 1.93, runtime dispatch, no `target-cpu=native`)
+with [`examples/precompute_benchmark.rs`](https://github.com/imazen/fast-ssim2/blob/main/fast-ssim2/examples/precompute_benchmark.rs),
+median of two 20-iteration runs (commit `c419b3d`, 2026-05-21):
+
+| Resolution | one-shot | warm `compare` | warm `compare_with` |
+|------------|----------|----------------|---------------------|
+| 256×256    | 7.8 ms   | 6.1 ms   | 4.2 ms   |
+| 512×512    | 33.4 ms  | 25.4 ms  | 20.5 ms  |
+| 1024×1024  | 148.6 ms | 107.6 ms | 90.4 ms  |
+| 1920×1080  | 279.8 ms | 207.4 ms | 160.3 ms |
+
+These figures are transcribed from committed result files under
+[`benchmarks/`](https://github.com/imazen/fast-ssim2/tree/main/benchmarks) — they
+describe those runs, not a fresh measurement on your machine. Run the commands
+above for your own numbers.
+
+To check **score agreement** against the upstream
+[`ssimulacra2`](https://crates.io/crates/ssimulacra2) crate (pinned to 0.5.1),
+the `compare_tool` binary prints both scores and their delta on a pair of images:
+
+```bash
+cd compare_tool && cargo run --release -- source.png distorted.png
+```
+<!-- crates.io:skip-end -->
 
 ## Advanced Usage
 
@@ -297,46 +341,51 @@ let score = compute_ssimulacra2(source, distorted)?;
 - **Image size:** 1x1 up to 16384x16384-equivalent pixels (`MAX_IMAGE_PIXELS`); inputs below the metric's 8x8 pyramid floor are reflect(mirror)-padded. The strip APIs (`compute_ssimulacra2_strip`, `compare_strip`) target very large images and require at least 8x8.
 - **MSRV:** 1.89.0
 
-## Attribution
+## Credits
 
-Fork of [rust-av/ssimulacra2](https://github.com/rust-av/ssimulacra2). Thank you to the rust-av team for the original implementation.
+This crate is a fork of [rust-av/ssimulacra2](https://github.com/rust-av/ssimulacra2)
+(BSD-2-Clause) — thank you to the rust-av team for the original Rust
+implementation. The SSIMULACRA2 metric itself was created by
+[Cloudinary](https://github.com/cloudinary/ssimulacra2) (Jon Sneyers and
+colleagues) and is maintained in [libjxl](https://github.com/libjxl/libjxl); all
+credit for the algorithm and its calibration belongs to them.
 
-**What's different:** Cross-platform SIMD acceleration (x86_64/aarch64/wasm32 via [archmage](https://crates.io/crates/archmage)), precomputed reference API, `imgref` support, `#![forbid(unsafe_code)]`.
+**What this fork adds:** cross-platform SIMD acceleration (x86_64 / aarch64 /
+wasm32 via [archmage](https://crates.io/crates/archmage)), a precomputed-reference
+batch API, a bounded-memory strip path, cooperative cancellation, `imgref`
+support, and `#![forbid(unsafe_code)]`.
+
+## License
+
+BSD-2-Clause, the same license as upstream
+[rust-av/ssimulacra2](https://github.com/rust-av/ssimulacra2). See
+[LICENSE](https://github.com/imazen/fast-ssim2/blob/main/LICENSE).
+
+We are glad to release our improvements under the original BSD-2-Clause license
+if upstream wants to take over maintenance of them — we would rather contribute
+back than maintain a parallel codebase. Open an issue or reach out.
 
 ## Image tech I maintain
 
 | | |
 |:--|:--|
-| State of the art codecs* | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] ([rav1d-safe] · [zenrav1e] · [zenavif-parse] · [zenavif-serialize]) · [zenjxl] ([jxl-encoder] · [zenjxl-decoder]) · [zentiff] · [zenbitmaps] · [heic] · [zenraw] · [zenpdf] · [ultrahdr] · [mozjpeg-rs] · [webpx] |
-| Compression | [zenflate] · [zenzop] |
-| Processing | [zenresize] · [zenfilters] · [zenquant] · [zenblend] |
-| Metrics | [zensim] · **fast-ssim2** · [butteraugli] · [resamplescope-rs] · [codec-eval] · [codec-corpus] |
-| Pixel types & color | [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] |
-| Pipeline | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] |
-| ImageResizer | [ImageResizer] (C#) — 24M+ NuGet downloads across all packages |
-| [Imageflow][] | Image optimization engine (Rust) — [.NET][imageflow-dotnet] · [node][imageflow-node] · [go][imageflow-go] — 9M+ NuGet downloads across all packages |
-| [Imageflow Server][] | [The fast, safe image server](https://www.imazen.io/) (Rust+C#) — 552K+ NuGet downloads, deployed by Fortune 500s and major brands |
+| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · [zenjxl] · [zenbitmaps] · [heic] · [zentiff] · [zenpdf] · [zensvg] · [zenjp2] · [zenraw] · [ultrahdr] |
+| Codec internals | [zenjxl-decoder] · [jxl-encoder] · [zenrav1e] · [rav1d-safe] · [zenavif-parse] · [zenavif-serialize] |
+| Compression | [zenflate] · [zenzop] · [zenzstd] |
+| Processing | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] |
+| Pixels & color | [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] |
+| Pipeline & framework | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zentract] |
+| Metrics | [zensim] · **fast-ssim2** · [butteraugli] · [zenmetrics] · [resamplescope-rs] |
+| Pickers & ML | [zenanalyze] · [zenpredict] · [zenpicker] |
+| Products | [Imageflow] image engine ([.NET][imageflow-dotnet] · [Node][imageflow-node] · [Go][imageflow-go]) · [Imageflow Server] · [ImageResizer] (C#) |
 
-<sub>* as of 2026</sub>
+<sub>¹ pure-Rust, `#![forbid(unsafe_code)]` codecs, as of 2026</sub>
 
 ### General Rust awesomeness
 
-[archmage] · [magetypes] · [enough] · [whereat] · [zenbench] · [cargo-copter]
+[zenbench] · [archmage] · [magetypes] · [enough] · [whereat] · [cargo-copter]
 
-[And other projects](https://www.imazen.io/open-source) · [GitHub @imazen](https://github.com/imazen) · [GitHub @lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith) · [NuGet](https://www.nuget.org/profiles/imazen) (over 30 million downloads / 87 packages)
-
-## License
-
-BSD-2-Clause (same as upstream)
-
-
-
-### Upstream Contribution
-
-This is a fork of [rust-av/ssimulacra2](https://github.com/rust-av/ssimulacra2) (BSD-2-Clause).
-We are willing to release our improvements under the original BSD-2-Clause
-license if upstream takes over maintenance of those improvements. We'd rather
-contribute back than maintain a parallel codebase. Open an issue or reach out.
+[Open source](https://www.imazen.io/open-source) · [@imazen](https://github.com/imazen) · [@lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith)
 
 [zenjpeg]: https://github.com/imazen/zenjpeg
 [zenpng]: https://github.com/imazen/zenpng
@@ -344,28 +393,29 @@ contribute back than maintain a parallel codebase. Open an issue or reach out.
 [zengif]: https://github.com/imazen/zengif
 [zenavif]: https://github.com/imazen/zenavif
 [zenjxl]: https://github.com/imazen/zenjxl
-[zentiff]: https://github.com/imazen/zentiff
 [zenbitmaps]: https://github.com/imazen/zenbitmaps
-[heic]: https://github.com/imazen/heic-decoder-rs
-[zenraw]: https://github.com/imazen/zenraw
+[heic]: https://github.com/imazen/heic
+[zentiff]: https://github.com/imazen/zentiff
 [zenpdf]: https://github.com/imazen/zenpdf
+[zensvg]: https://github.com/imazen/zenextras
+[zenjp2]: https://github.com/imazen/zenextras
+[zenraw]: https://github.com/imazen/zenraw
 [ultrahdr]: https://github.com/imazen/ultrahdr
-[jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenjxl-decoder]: https://github.com/imazen/zenjxl-decoder
-[rav1d-safe]: https://github.com/imazen/rav1d-safe
+[jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenrav1e]: https://github.com/imazen/zenrav1e
-[mozjpeg-rs]: https://github.com/imazen/mozjpeg-rs
+[rav1d-safe]: https://github.com/imazen/rav1d-safe
 [zenavif-parse]: https://github.com/imazen/zenavif-parse
 [zenavif-serialize]: https://github.com/imazen/zenavif-serialize
-[webpx]: https://github.com/imazen/webpx
 [zenflate]: https://github.com/imazen/zenflate
 [zenzop]: https://github.com/imazen/zenzop
+[zenzstd]: https://github.com/imazen/zenzstd
 [zenresize]: https://github.com/imazen/zenresize
-[zenfilters]: https://github.com/imazen/zenfilters
 [zenquant]: https://github.com/imazen/zenquant
 [zenblend]: https://github.com/imazen/zenblend
-[zensim]: https://github.com/imazen/zensim
-[butteraugli]: https://github.com/imazen/butteraugli
+[zenfilters]: https://github.com/imazen/zenfilters
+[zensally]: https://github.com/imazen/zensally
+[zentone]: https://github.com/imazen/zentone
 [zenpixels]: https://github.com/imazen/zenpixels
 [zenpixels-convert]: https://github.com/imazen/zenpixels
 [linear-srgb]: https://github.com/imazen/linear-srgb
@@ -375,20 +425,26 @@ contribute back than maintain a parallel codebase. Open an issue or reach out.
 [zencodecs]: https://github.com/imazen/zencodecs
 [zenlayout]: https://github.com/imazen/zenlayout
 [zennode]: https://github.com/imazen/zennode
-[Imageflow]: https://github.com/imazen/imageflow
-[Imageflow Server]: https://github.com/imazen/imageflow-server
-[imageflow-dotnet]: https://github.com/imazen/imageflow-dotnet
-[imageflow-node]: https://github.com/imazen/imageflow-node
-[imageflow-go]: https://github.com/imazen/imageflow-go
-[ImageResizer]: https://github.com/imazen/resizer
+[zenwasm]: https://github.com/imazen/zenwasm
+[zentract]: https://github.com/imazen/zentract
+[zensim]: https://github.com/imazen/zensim
+[butteraugli]: https://github.com/imazen/butteraugli
+[zenmetrics]: https://github.com/imazen/zenmetrics
+[resamplescope-rs]: https://github.com/imazen/resamplescope-rs
+[zenanalyze]: https://github.com/imazen/zenanalyze
+[zenpredict]: https://github.com/imazen/zenanalyze
+[zenpicker]: https://github.com/imazen/zenanalyze
+[zenbench]: https://github.com/imazen/zenbench
 [archmage]: https://github.com/imazen/archmage
 [magetypes]: https://github.com/imazen/archmage
 [enough]: https://github.com/imazen/enough
+[whereat]: https://github.com/lilith/whereat
+[cargo-copter]: https://github.com/imazen/cargo-copter
+[Imageflow]: https://github.com/imazen/imageflow
+[Imageflow Server]: https://github.com/imazen/imageflow-dotnet-server
+[ImageResizer]: https://github.com/imazen/resizer
+[imageflow-dotnet]: https://github.com/imazen/imageflow-dotnet
+[imageflow-node]: https://github.com/imazen/imageflow-node
+[imageflow-go]: https://github.com/imazen/imageflow-go
 [`enough::Unstoppable`]: https://docs.rs/enough/latest/enough/struct.Unstoppable.html
 [`Ssimulacra2Error::Cancelled`]: https://docs.rs/fast-ssim2/latest/fast_ssim2/enum.Ssimulacra2Error.html#variant.Cancelled
-[whereat]: https://github.com/lilith/whereat
-[zenbench]: https://github.com/imazen/zenbench
-[cargo-copter]: https://github.com/imazen/cargo-copter
-[resamplescope-rs]: https://github.com/imazen/resamplescope-rs
-[codec-eval]: https://github.com/imazen/codec-eval
-[codec-corpus]: https://github.com/imazen/codec-corpus
