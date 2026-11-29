@@ -274,7 +274,7 @@ impl Evaluation for Ssimulacra2Evaluation {
                 *w,
                 *h,
                 SampleStride(*w as usize),
-                PlaneFormat::new(PlaneRole::Extra(0), SampleType::F32),
+                PlaneFormat::new(PlaneRole::extra(0), SampleType::F32),
             )
             .ok()?;
             let grid = MapGrid::new(*w, *h).ok()?;
@@ -299,7 +299,7 @@ impl Evaluation for Ssimulacra2Evaluation {
                 sw,
                 sh,
                 SampleStride(scale.width),
-                PlaneFormat::new(PlaneRole::Extra(entry.extra_id), SampleType::F32),
+                PlaneFormat::new(PlaneRole::extra(entry.extra_id), SampleType::F32),
             )
             .ok()?;
             let grid = MapGrid::new(iw, ih)

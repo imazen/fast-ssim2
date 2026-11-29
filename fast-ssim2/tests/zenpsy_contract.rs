@@ -133,7 +133,7 @@ fn score_only_warm_and_cold_match_native_bit_exact() {
     let dm_maps: Vec<_> = warm_dm.maps().collect();
     assert_eq!(dm_maps.len(), 1);
     assert_eq!(dm_maps[0].spec.key(), "diffmap");
-    assert_eq!(dm_maps[0].values.format().role, PlaneRole::Extra(0));
+    assert_eq!(dm_maps[0].values.format().role, PlaneRole::extra(0));
     assert_eq!(dm_maps[0].values.width(), w);
     assert_eq!(dm_maps[0].values.height(), h);
 
@@ -144,7 +144,7 @@ fn score_only_warm_and_cold_match_native_bit_exact() {
     let native_maps: Vec<_> = warm_native.maps().collect();
     assert!(native_maps.len() >= 9);
     for (idx, m) in native_maps.iter().enumerate() {
-        assert_eq!(m.values.format().role, PlaneRole::Extra(idx as u16));
+        assert_eq!(m.values.format().role, PlaneRole::extra(idx as u16));
     }
 
     // Unknown map name fails with NoMap before computation.

@@ -20,7 +20,7 @@ zenbench = "0.1.11"
 sha2 = "0.11.0"
 
 [patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "7fa068834f8074c2630a352b25f355f7c90751f8" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "07a9efb91a3e2d1a693db1b0d057377efcd35966" }
 
 [profile.release]
 lto = "thin"
