@@ -9,6 +9,9 @@ publish = false
 [dependencies]
 fast-ssim2 = { path = "../../fast-ssim2", default-features = false }
 
+[patch.crates-io]
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3" }
+
 [features]
 hdr-pu = ["fast-ssim2/hdr-pu"]
 

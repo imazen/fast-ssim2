@@ -5,7 +5,7 @@
 use crate::pipeline::{Kernel, Opts, XybFlavor};
 use crate::precompute::Ssimulacra2Reference;
 use crate::{Ssimulacra2Config, Ssimulacra2Error};
-use zenpixels::PixelSlice;
+use zenpixels::PixelView;
 
 /// Default number of halo rows above and below each strip.
 ///
@@ -93,8 +93,8 @@ impl StripConfig {
 
 /// Internal SDR strip runner. Materializes inputs before processing strips.
 pub(crate) fn compute_strip_inner(
-    source: &PixelSlice<'_>,
-    distorted: &PixelSlice<'_>,
+    source: &PixelView<'_>,
+    distorted: &PixelView<'_>,
     config: &Ssimulacra2Config<'_>,
 ) -> Result<f64, Ssimulacra2Error> {
     use crate::source::PreparedInput;
@@ -107,8 +107,8 @@ pub(crate) fn compute_strip_inner(
         flavor: XybFlavor::CubeRoot,
     };
     let strip_height = sc.strip_height;
-    let p1 = crate::source::funnel(source)?;
-    let p2 = crate::source::funnel(distorted)?;
+    let p1 = crate::source::funnel_stoppable(source, stop)?;
+    let p2 = crate::source::funnel_stoppable(distorted, stop)?;
     if matches!(p1, PreparedInput::Native(_)) || matches!(p2, PreparedInput::Native(_)) {
         return Err(Ssimulacra2Error::InvalidConfiguration(
             "native HDR strip evaluation is not supported",
@@ -171,10 +171,11 @@ impl Ssimulacra2Reference {
     /// [`Ssimulacra2Reference::compare_with_config`] with `config.strip`.
     pub(crate) fn compare_strip_inner(
         &self,
-        distorted: &PixelSlice<'_>,
+        distorted: &PixelView<'_>,
         config: &Ssimulacra2Config<'_>,
     ) -> Result<f64, Ssimulacra2Error> {
-        if distorted.width() as usize != self.width() || distorted.rows() as usize != self.height()
+        if distorted.width() as usize != self.width()
+            || distorted.height() as usize != self.height()
         {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
@@ -184,7 +185,7 @@ impl Ssimulacra2Reference {
         let stop: &dyn enough::Stop = config.stop.unwrap_or(&enough::Unstoppable);
         let strip_height = sc.strip_height;
         let cache = self.cache();
-        let p = crate::source::funnel(distorted)?;
+        let p = crate::source::funnel_stoppable(distorted, stop)?;
         if self.native_hdr || matches!(p, crate::source::PreparedInput::Native(_)) {
             return Err(Ssimulacra2Error::InvalidConfiguration(
                 "native HDR strip evaluation is not supported",

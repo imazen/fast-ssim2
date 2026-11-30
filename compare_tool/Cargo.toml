@@ -7,3 +7,7 @@ edition = "2021"
 ssimulacra2 = "=0.5.1"
 fast-ssim2 = { path = "../fast-ssim2" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+
+[patch.crates-io]
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3" }
+linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "2782cc6a2dbd4efaed95b6650f5f04a677be509e" }
