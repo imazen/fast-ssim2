@@ -6,6 +6,7 @@ fn graya16_srgb() -> PixelFormat {
         SampleLayout::GRAYA16,
         ColorSpace::GRAY_SRGB.with_alpha(AlphaMode::Straight),
     )
+    .unwrap()
 }
 
 fn grayaf32_linear() -> PixelFormat {
@@ -13,6 +14,7 @@ fn grayaf32_linear() -> PixelFormat {
         SampleLayout::GRAYAF32,
         ColorSpace::GRAY_LINEAR.with_alpha(AlphaMode::Straight),
     )
+    .unwrap()
 }
 
 fn floats<'a>(values: &'a [f32], fmt: PixelFormat, stride: usize) -> PixelView<'a> {
@@ -43,11 +45,13 @@ fn linear_alpha_and_gray_respect_layout_and_stride() {
         } else {
             [0.25, 0.5, 99.0, 99.0, 0.75, 0.25]
         };
-        let fmt = grayaf32_linear().with_alpha(if premult {
-            AlphaMode::Premultiplied
-        } else {
-            AlphaMode::Straight
-        });
+        let fmt = grayaf32_linear()
+            .with_alpha(if premult {
+                AlphaMode::Premultiplied
+            } else {
+                AlphaMode::Straight
+            })
+            .unwrap();
         let p = funnel(&floats(&gray, fmt, 16)).unwrap();
         let PreparedInput::Linear { planes, alpha, .. } = p else {
             panic!("linear expected")
@@ -98,7 +102,8 @@ fn hdr_layouts_decode_the_same_colors() {
                         (32, true, true) => grayaf32_linear(),
                         _ => unreachable!(),
                     }
-                    .with_transfer(transfer);
+                    .with_transfer(transfer)
+                    .unwrap();
                     let values: &[u8] = if gray {
                         &[51, 128]
                     } else {
@@ -164,7 +169,7 @@ fn hdr_layouts_decode_the_same_colors() {
                         for y in 0..2 {
                             bgr.swap(y * stride, y * stride + 2);
                         }
-                        let bgr_fmt = PixelFormat::BGRA8_SRGB.with_transfer(transfer);
+                        let bgr_fmt = PixelFormat::BGRA8_SRGB.with_transfer(transfer).unwrap();
                         let view = PixelView::new(&bgr, 1, 2, stride, &bgr_fmt).unwrap();
                         let PreparedInput::Linear {
                             planes: bgr_planes,
@@ -216,7 +221,9 @@ fn native_hdr_gray_power_keeps_cpp_rounding() {
     // Independent C++ frontend-gray capture, HLG at 1000 nits, code 271/65535.
     // f64::powf followed by an f32 cast differs by one bit from this oracle.
     let samples = [f32::from_bits(0x3b878088)];
-    let fmt = PixelFormat::GRAYF32_LINEAR.with_transfer(Transfer::Hlg(HlgMode::Scene));
+    let fmt = PixelFormat::GRAYF32_LINEAR
+        .with_transfer(Transfer::Hlg(HlgMode::Scene))
+        .unwrap();
     let image = PixelView::new(bytemuck::cast_slice(&samples), 1, 1, 4, &fmt).unwrap();
     let prepared = funnel(&image).unwrap();
     let linear = crate::linearize_prepared(&prepared, 1, 0.5);
@@ -258,17 +265,20 @@ fn native_hdr_frontend_matches_cpp() {
                 "18" => Transfer::Hlg(HlgMode::Scene),
                 _ => panic!("transfer"),
             })
+            .unwrap()
             .with_primaries(match fields[1] {
                 "1" => Primaries::Bt709,
                 "9" => Primaries::Bt2020,
                 "11" => Primaries::DisplayP3,
                 _ => panic!("primaries"),
             })
+            .unwrap()
             .with_alpha(if fields[4] == "1" {
                 AlphaMode::Straight
             } else {
                 AlphaMode::Opaque
             })
+            .unwrap()
             .with_white(DiffuseWhite::new(target).unwrap());
             continue;
         }
@@ -277,7 +287,7 @@ fn native_hdr_frontend_matches_cpp() {
             .map(|i| f32::from_bits(u32::from_str_radix(&line[i * 8..i * 8 + 8], 16).unwrap()))
             .collect();
         let gray = [values[0], values[3]];
-        let samples = if format.layout == SampleLayout::GRAYAF32 {
+        let samples = if format.layout() == SampleLayout::GRAYAF32 {
             &gray[..]
         } else {
             &values[..4]
@@ -286,7 +296,7 @@ fn native_hdr_frontend_matches_cpp() {
             bytemuck::cast_slice(samples),
             1,
             1,
-            format.layout.bytes_per_pixel(),
+            format.layout().bytes_per_pixel(),
             &format,
         )
         .unwrap();
@@ -406,12 +416,15 @@ fn native_hdr_dense_frontend_matches_cpp() {
                         };
                         let fmt = fmt
                             .with_transfer(transfer)
+                            .unwrap()
                             .with_primaries(primaries)
+                            .unwrap()
                             .with_alpha(if alpha {
                                 AlphaMode::Straight
                             } else {
                                 AlphaMode::Opaque
                             })
+                            .unwrap()
                             .with_white(DiffuseWhite::new(target).unwrap());
                         let bytes = if transfer == Transfer::Linear {
                             bytemuck::cast_slice(&floats)
@@ -422,7 +435,7 @@ fn native_hdr_dense_frontend_matches_cpp() {
                             bytes,
                             65536,
                             1,
-                            65536 * fmt.layout.bytes_per_pixel(),
+                            65536 * fmt.layout().bytes_per_pixel(),
                             &fmt,
                         )
                         .unwrap();
@@ -480,7 +493,9 @@ fn native_hdr_dense_frontend_matches_cpp() {
 
 #[test]
 fn unpremultiply_f32_preserves_normal_bits_and_avoids_subnormal_nan() {
-    let fmt = PixelFormat::RGBAF32_LINEAR.with_alpha(AlphaMode::Premultiplied);
+    let fmt = PixelFormat::RGBAF32_LINEAR
+        .with_alpha(AlphaMode::Premultiplied)
+        .unwrap();
     let min_subnormal = f32::from_bits(1);
     let pixels: [f32; 8] = [0.1, 0.2, 0.0, 0.3, 0.0, 0.0, 0.0, min_subnormal];
     let bytes = bytemuck::cast_slice(&pixels);
@@ -531,7 +546,7 @@ fn funnel_stoppable_and_strip_unpack_poll_during_row_loops() {
     let gray8_fmt = PixelFormat::GRAY8_SRGB;
     let gray16_fmt = PixelFormat::GRAY16_SRGB;
     let grayf32_fmt = PixelFormat::GRAYF32_LINEAR;
-    let graya_fmt = grayaf32_linear().with_alpha(AlphaMode::Straight);
+    let graya_fmt = grayaf32_linear().with_alpha(AlphaMode::Straight).unwrap();
     let cases: Vec<(&str, PixelView<'_>)> = vec![
         (
             "gray8",

@@ -555,11 +555,11 @@ fn validate_f32_samples_stoppable(
     latch: &LatchingStop<'_>,
 ) -> MetricResult<()> {
     let fmt = view.format();
-    if fmt.layout.sample != SampleType::F32 {
+    if fmt.layout().sample() != SampleType::F32 {
         return Ok(());
     }
-    let alpha_active = matches!(fmt.color.alpha(), AlphaMode::Straight);
-    let (channels, bpp) = match fmt.layout.order {
+    let alpha_active = matches!(fmt.color().alpha(), AlphaMode::Straight);
+    let (channels, bpp) = match fmt.layout().order() {
         ChannelOrder::Rgb => (3usize, 12usize),
         ChannelOrder::Rgba => (if alpha_active { 4 } else { 3 }, 16),
         ChannelOrder::Gray => (1, 4),
@@ -607,7 +607,7 @@ fn validate_view_ingress(
                 ),
         );
     }
-    if view.format().color.alpha() == AlphaMode::Premultiplied {
+    if view.format().color().alpha() == AlphaMode::Premultiplied {
         return fail(
             MetricError::new(ErrorKind::UnsupportedInput)
                 .with_metric("ssimulacra2")
@@ -616,7 +616,7 @@ fn validate_view_ingress(
                 ),
         );
     }
-    match view.format().color {
+    match *view.format().color() {
         ColorSpace::Rgb {
             transfer, white, ..
         }
@@ -650,7 +650,7 @@ fn validate_view_ingress(
 }
 
 fn is_native_hdr(view: &PixelView<'_>) -> bool {
-    match view.format().color {
+    match *view.format().color() {
         ColorSpace::Rgb {
             primaries,
             transfer,

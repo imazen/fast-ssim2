@@ -21,7 +21,9 @@ fn srgb_f32_owned(data: Vec<[f32; 3]>, w: usize, h: usize) -> zenpixels::PixelBu
         data,
         w as u32,
         h as u32,
-        zenpixels::PixelFormat::RGBF32_LINEAR.with_transfer(zenpixels::Transfer::Srgb),
+        zenpixels::PixelFormat::RGBF32_LINEAR
+            .with_transfer(zenpixels::Transfer::Srgb)
+            .unwrap(),
     )
     .unwrap()
 }

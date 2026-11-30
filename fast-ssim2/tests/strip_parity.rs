@@ -246,7 +246,9 @@ fn generate_encoded_rgb(width: usize, height: usize, seed: u32) -> zenpixels::Pi
         data,
         width as u32,
         height as u32,
-        zenpixels::PixelFormat::RGBF32_LINEAR.with_transfer(zenpixels::Transfer::Srgb),
+        zenpixels::PixelFormat::RGBF32_LINEAR
+            .with_transfer(zenpixels::Transfer::Srgb)
+            .unwrap(),
     )
     .unwrap()
 }

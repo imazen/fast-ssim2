@@ -133,7 +133,7 @@ fn score_only_warm_and_cold_match_native_bit_exact() {
     let dm_maps: Vec<_> = warm_dm.maps().collect();
     assert_eq!(dm_maps.len(), 1);
     assert_eq!(dm_maps[0].spec.key(), "diffmap");
-    assert_eq!(dm_maps[0].values.format().role, PlaneRole::extra(0));
+    assert_eq!(dm_maps[0].values.format().role(), PlaneRole::extra(0));
     assert_eq!(dm_maps[0].values.width(), w);
     assert_eq!(dm_maps[0].values.height(), h);
 
@@ -144,7 +144,7 @@ fn score_only_warm_and_cold_match_native_bit_exact() {
     let native_maps: Vec<_> = warm_native.maps().collect();
     assert!(native_maps.len() >= 9);
     for (idx, m) in native_maps.iter().enumerate() {
-        assert_eq!(m.values.format().role, PlaneRole::extra(idx as u16));
+        assert_eq!(m.values.format().role(), PlaneRole::extra(idx as u16));
     }
 
     // Unknown map name fails with NoMap before computation.
@@ -198,7 +198,8 @@ fn rejects_invalid_floats_premultiplied_alpha_and_unsupported_hlg_rendering() {
             alpha: AlphaMode::None,
             white: None,
         },
-    );
+    )
+    .unwrap();
     let hdr = PixelView::new(&hdr_bytes, w, h, w as usize * 6, &hdr_fmt).unwrap();
     let err = score(&mut metric, &sdr, &hdr, EvalOpts::new()).unwrap_err();
     assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
@@ -247,7 +248,8 @@ fn rejects_invalid_floats_premultiplied_alpha_and_unsupported_hlg_rendering() {
             alpha: AlphaMode::Premultiplied,
             white: None,
         },
-    );
+    )
+    .unwrap();
     let premul_v = PixelView::from_typed(&premul_px, w, h, &premul_fmt).unwrap();
     assert_eq!(
         score(&mut metric, &premul_v, &premul_v, EvalOpts::new())
@@ -295,7 +297,8 @@ fn rejects_invalid_floats_premultiplied_alpha_and_unsupported_hlg_rendering() {
                 alpha: AlphaMode::None,
                 white,
             },
-        );
+        )
+        .unwrap();
         let hlg_v = PixelView::new(&hdr_bytes, w, h, w as usize * 6, &fmt).unwrap();
         assert_eq!(
             score(&mut metric, &hlg_v, &hlg_v, EvalOpts::new())

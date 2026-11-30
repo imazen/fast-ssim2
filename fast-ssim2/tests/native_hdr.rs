@@ -7,7 +7,7 @@ use fast_ssim2::{
     compute_ssimulacra2_with_config,
 };
 use native_hdr::Case;
-use zenpixels::{AlphaMode, BufferError, ColorError, HlgMode};
+use zenpixels::{AlphaMode, ColorError, HlgMode};
 
 #[test]
 fn native_hdr_scores_maps_and_cpp_reference() {
@@ -138,8 +138,9 @@ fn native_default_targets_and_strided_integer_layouts() {
                     } else {
                         PixelFormat::RGBA8_SRGB
                     }
-                    .with_transfer(transfer);
-                    let fmt_b = PixelFormat::RGBAF32_LINEAR.with_transfer(transfer);
+                    .with_transfer(transfer)
+                    .unwrap();
+                    let fmt_b = PixelFormat::RGBAF32_LINEAR.with_transfer(transfer).unwrap();
                     let a =
                         PixelView::new(&rgba, width as u32, height as u32, stride, &fmt_a).unwrap();
                     let b = PixelView::new(
@@ -276,16 +277,13 @@ fn alpha_metadata_without_a_stored_channel_is_rejected() {
             Transfer::Linear,
         ] {
             for alpha in [AlphaMode::Straight, AlphaMode::Premultiplied] {
-                let fmt = base.clone().with_transfer(transfer).with_alpha(alpha);
-                let bpp = fmt.layout.bytes_per_pixel();
-                let data = vec![0u32; 64 * bpp / 4];
-                let err = PixelView::new(bytemuck::cast_slice(&data), 8, 8, 8 * bpp, &fmt)
-                    .expect_err("alpha metadata without a stored channel must fail validation");
-                assert_eq!(
-                    *err.error(),
-                    BufferError::InvalidFormat(ColorError::AlphaLayoutMismatch),
-                    "{fmt:?}"
-                );
+                let error = base
+                    .clone()
+                    .with_transfer(transfer)
+                    .unwrap()
+                    .with_alpha(alpha)
+                    .unwrap_err();
+                assert_eq!(*error.error(), ColorError::AlphaLayoutMismatch, "{base:?}");
             }
         }
     }

@@ -12,7 +12,7 @@ fn floats<'a>(data: &'a [f32], w: u32, h: u32, fmt: &'a PixelFormat) -> PixelVie
         bytemuck::cast_slice(data),
         w,
         h,
-        w as usize * fmt.layout.bytes_per_pixel(),
+        w as usize * fmt.layout().bytes_per_pixel(),
         fmt,
     )
     .unwrap()
@@ -174,7 +174,7 @@ fn hdr_composites_in_nits_and_rejects_strips() {
 #[test]
 fn integer_grayscale_matches_expanded_rgb() {
     fn mk<'a>(data: &'a [u8], fmt: &'a PixelFormat) -> PixelView<'a> {
-        PixelView::new(data, 8, 8, 8 * fmt.layout.bytes_per_pixel(), fmt).unwrap()
+        PixelView::new(data, 8, 8, 8 * fmt.layout().bytes_per_pixel(), fmt).unwrap()
     }
 
     let gray: Vec<u8> = (0..64).map(|i| (i * 37 % 255) as u8).collect();

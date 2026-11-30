@@ -353,7 +353,11 @@ mod tests {
             w as u32,
             h as u32,
             w * 12,
-            FormatCow::from_owned(PixelFormat::RGBF32_LINEAR.with_transfer(Transfer::Srgb)),
+            FormatCow::from_owned(
+                PixelFormat::RGBF32_LINEAR
+                    .with_transfer(Transfer::Srgb)
+                    .unwrap(),
+            ),
         )
         .unwrap()
     }

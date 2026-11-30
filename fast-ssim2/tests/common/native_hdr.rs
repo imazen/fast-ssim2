@@ -59,17 +59,20 @@ impl Case {
                 18 => Transfer::Hlg(HlgMode::Scene),
                 _ => panic!("transfer"),
             })
+            .unwrap()
             .with_primaries(match self.primaries {
                 1 => Primaries::Bt709,
                 9 => Primaries::Bt2020,
                 11 => Primaries::DisplayP3,
                 _ => panic!("primaries"),
             })
+            .unwrap()
             .with_alpha(if has_alpha {
                 AlphaMode::Straight
             } else {
                 AlphaMode::Opaque
             })
+            .unwrap()
             .with_white(DiffuseWhite::new(self.target).unwrap());
         PixelView::new_with_format_cow(
             bytemuck::cast_slice(data),

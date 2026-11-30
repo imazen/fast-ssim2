@@ -682,7 +682,9 @@ mod tests {
             h as u32,
             w * 12,
             zenpixels::FormatCow::from_owned(
-                zenpixels::PixelFormat::RGBF32_LINEAR.with_transfer(zenpixels::Transfer::Srgb),
+                zenpixels::PixelFormat::RGBF32_LINEAR
+                    .with_transfer(zenpixels::Transfer::Srgb)
+                    .unwrap(),
             ),
         )
         .unwrap()

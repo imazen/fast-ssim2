@@ -121,9 +121,9 @@ pub(crate) fn checked_dimensions(w: usize, h: usize) -> Result<usize, Ssimulacra
 
 fn validate_alpha_layout(fmt: &PixelFormat) -> Result<(), Ssimulacra2Error> {
     if matches!(
-        fmt.color.alpha(),
+        fmt.color().alpha(),
         AlphaMode::Straight | AlphaMode::Premultiplied
-    ) && !fmt.layout.order.has_alpha_slot()
+    ) && !fmt.layout().order().has_alpha_slot()
     {
         return Err(Ssimulacra2Error::UnsupportedInput(
             "alpha semantics require a stored alpha channel",
@@ -149,12 +149,12 @@ pub(crate) fn funnel_stoppable(
     let fmt = view.format();
     let (w, h) = (view.width() as usize, view.height() as usize);
     let npix = checked_dimensions(w, h)?;
-    if fmt.layout.packing != BitPacking::Full {
+    if fmt.layout().packing() != BitPacking::Full {
         return Err(Ssimulacra2Error::UnsupportedInput(
             "bit-packed pixel layouts are not supported",
         ));
     }
-    let color = extract_color(&fmt.color)?;
+    let color = extract_color(&fmt.color())?;
 
     if matches!(color.transfer, Transfer::Pq | Transfer::Hlg(_))
         || (color.transfer == Transfer::Linear
@@ -168,9 +168,9 @@ pub(crate) fn funnel_stoppable(
     match color.transfer {
         Transfer::Srgb => {}
         Transfer::Linear => {
-            if fmt.layout.sample != SampleType::F32
+            if fmt.layout().sample() != SampleType::F32
                 || !matches!(
-                    fmt.layout.order,
+                    fmt.layout().order(),
                     ChannelOrder::Rgba
                         | ChannelOrder::Rgb
                         | ChannelOrder::Gray
@@ -234,7 +234,7 @@ pub(crate) fn funnel_stoppable(
             Ok(a)
         };
 
-    let out = match (fmt.layout.sample, fmt.layout.order, color.transfer) {
+    let out = match (fmt.layout().sample(), fmt.layout().order(), color.transfer) {
         // ---------------------------------------------------- encoded u8
         (SampleType::U8, ChannelOrder::Rgb, _) => {
             let mut rgb = Vec::with_capacity(npix * 3);
@@ -556,9 +556,9 @@ fn unpremultiply_stoppable(
     stop.check().map_err(Ssimulacra2Error::Cancelled)?;
     let (w, h) = (view.width() as usize, view.height() as usize);
     let stride = view.stride_bytes();
-    let layout = view.format().layout;
+    let layout = view.format().layout();
     let mut out = view.as_strided_bytes().to_vec();
-    match (layout.sample, layout.order) {
+    match (layout.sample(), layout.order()) {
         (
             SampleType::U8,
             ChannelOrder::Rgba | ChannelOrder::Bgra | ChannelOrder::Rgbx | ChannelOrder::Bgrx,
@@ -676,13 +676,13 @@ pub(crate) fn funnel_nits(view: &PixelView<'_>) -> Result<PreparedInput, Ssimula
     let fmt = view.format();
     let (w, h) = (view.width() as usize, view.height() as usize);
     let npix = checked_dimensions(w, h)?;
-    if fmt.layout.packing != BitPacking::Full {
+    if fmt.layout().packing() != BitPacking::Full {
         return Err(Ssimulacra2Error::UnsupportedInput(
             "bit-packed pixel layouts are not supported",
         ));
     }
     validate_alpha_layout(fmt)?;
-    let color = extract_color(&fmt.color)?;
+    let color = extract_color(&fmt.color())?;
     if color.range != SignalRange::Full {
         return Err(Ssimulacra2Error::UnsupportedInput(
             "narrow/limited signal range — expand to full range upstream",
@@ -698,9 +698,9 @@ pub(crate) fn funnel_nits(view: &PixelView<'_>) -> Result<PreparedInput, Ssimula
         ));
     }
     if linear
-        && !(fmt.layout.sample == SampleType::F32
+        && !(fmt.layout().sample() == SampleType::F32
             && matches!(
-                fmt.layout.order,
+                fmt.layout().order(),
                 ChannelOrder::Rgb
                     | ChannelOrder::Rgba
                     | ChannelOrder::Gray
@@ -714,7 +714,7 @@ pub(crate) fn funnel_nits(view: &PixelView<'_>) -> Result<PreparedInput, Ssimula
 
     // Premultiplied alpha un-multiplied in code-value space first.
     let data: Cow<'_, [u8]> = if color.alpha == AlphaMode::Premultiplied {
-        Cow::Owned(unpremultiply(view))
+        Cow::Owned(unpremultiply_stoppable(view, &enough::Unstoppable)?)
     } else {
         Cow::Borrowed(view.as_strided_bytes())
     };
@@ -781,8 +781,8 @@ pub(crate) fn funnel_nits(view: &PixelView<'_>) -> Result<PreparedInput, Ssimula
         (planes, alpha)
     };
 
-    let bpp = fmt.layout.bytes_per_pixel();
-    let (planes, alpha) = match (fmt.layout.sample, fmt.layout.order) {
+    let bpp = fmt.layout().bytes_per_pixel();
+    let (planes, alpha) = match (fmt.layout().sample(), fmt.layout().order()) {
         (
             SampleType::U8,
             ChannelOrder::Rgb
@@ -792,12 +792,15 @@ pub(crate) fn funnel_nits(view: &PixelView<'_>) -> Result<PreparedInput, Ssimula
             | ChannelOrder::Bgrx
             | ChannelOrder::Gray,
         ) => {
-            let (a_off, gray) = match fmt.layout.order {
+            let (a_off, gray) = match fmt.layout().order() {
                 ChannelOrder::Gray => (0, true),
                 _ => (3, false),
             };
             let rd = |p: &[u8]| p[0] as f32 * (1.0 / 255.0);
-            let bgr = matches!(fmt.layout.order, ChannelOrder::Bgra | ChannelOrder::Bgrx);
+            let bgr = matches!(
+                fmt.layout().order(),
+                ChannelOrder::Bgra | ChannelOrder::Bgrx
+            );
             rgb_planes(&data, bpp, 1, &rd, gray, alpha_present, a_off, bgr)
         }
         (
@@ -805,7 +808,7 @@ pub(crate) fn funnel_nits(view: &PixelView<'_>) -> Result<PreparedInput, Ssimula
             ChannelOrder::Rgb | ChannelOrder::Rgba | ChannelOrder::Gray | ChannelOrder::GrayAlpha,
         ) => {
             let gray = matches!(
-                fmt.layout.order,
+                fmt.layout().order(),
                 ChannelOrder::Gray | ChannelOrder::GrayAlpha
             );
             let rd = |p: &[u8]| u16::from_ne_bytes([p[0], p[1]]) as f32 * (1.0 / 65535.0);
@@ -816,7 +819,7 @@ pub(crate) fn funnel_nits(view: &PixelView<'_>) -> Result<PreparedInput, Ssimula
             ChannelOrder::Rgb | ChannelOrder::Rgba | ChannelOrder::Gray | ChannelOrder::GrayAlpha,
         ) => {
             let gray = matches!(
-                fmt.layout.order,
+                fmt.layout().order(),
                 ChannelOrder::Gray | ChannelOrder::GrayAlpha
             );
             let rd = |p: &[u8]| f32::from_ne_bytes([p[0], p[1], p[2], p[3]]);

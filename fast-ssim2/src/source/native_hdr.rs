@@ -31,19 +31,19 @@ impl NativeInput {
     ) -> Result<Self, Ssimulacra2Error> {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
         let fmt = view.format();
-        if fmt.layout.packing != BitPacking::Full {
+        if fmt.layout().packing() != BitPacking::Full {
             return Err(Ssimulacra2Error::UnsupportedInput(
                 "bit-packed pixel layouts are not supported",
             ));
         }
         validate_alpha_layout(fmt)?;
-        let color = extract_color(&fmt.color)?;
+        let color = extract_color(&fmt.color())?;
         if color.range != SignalRange::Full {
             return Err(Ssimulacra2Error::UnsupportedInput(
                 "native HDR requires full signal range",
             ));
         }
-        let (bytes, gray, bgr) = match (fmt.layout.sample, fmt.layout.order) {
+        let (bytes, gray, bgr) = match (fmt.layout().sample(), fmt.layout().order()) {
             (SampleType::U8, ChannelOrder::Rgb | ChannelOrder::Rgba | ChannelOrder::Rgbx) => {
                 (1, false, false)
             }
@@ -93,7 +93,7 @@ impl NativeInput {
         } else {
             Cow::Borrowed(view.as_strided_bytes())
         };
-        let bpp = fmt.layout.bytes_per_pixel();
+        let bpp = fmt.layout().bytes_per_pixel();
         let stride = view.stride_bytes();
         let read = |p: &[u8]| match bytes {
             1 => p[0] as f32 * (1.0 / 255.0),

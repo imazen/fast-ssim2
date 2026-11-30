@@ -37,8 +37,8 @@ rayon = { version = "1.12.0", optional = true }
 thiserror = "2.0.20"
 linear-srgb = { version = "0.6.7", default-features = false, features = ["transfer"] }
 bytemuck = { version = "1.25.2", default-features = false }
-zenpixels = { version = ">=0.5.0, <0.6.0", git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3", default-features = false }
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3", default-features = false, optional = true }
+zenpixels = { version = ">=0.5.0, <0.6.0", git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db", default-features = false }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db", default-features = false, optional = true }
 
 [dev-dependencies]
 almost-enough = "0.4.4"

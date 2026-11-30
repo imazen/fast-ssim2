@@ -107,7 +107,9 @@ fn bt2020_primaries_accepted_in_pu() {
     // Linear-f32 with BT.2020 primaries — no gamut conversion, opsin
     // consumes primaries as-is (zensim convention).
     let data = vec![150.0f32; 64 * 64 * 3];
-    let fmt = PixelFormat::RGBF32_LINEAR.with_primaries(zenpixels::Primaries::Bt2020);
+    let fmt = PixelFormat::RGBF32_LINEAR
+        .with_primaries(zenpixels::Primaries::Bt2020)
+        .unwrap();
     let s = PixelView::new(bytemuck::cast_slice(&data), 64, 64, 64 * 12, &fmt).unwrap();
     let score = compute_ssimulacra2_pu(&s, &s).unwrap();
     assert!((score - 100.0).abs() < 0.01, "identical BT.2020: {score}");
