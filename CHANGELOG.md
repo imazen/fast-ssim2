@@ -15,24 +15,24 @@
 ## [0.9.1] - 2026-10-31
 
 ### Deprecated
-- `hdr-pu`, `compute_ssimulacra2_pu` and `compute_ssimulacra2_pu_with_config`: native HDR uses the standard APIs without the feature; PU21 remains available with its existing score definition. Local/path builds warn on feature enablement and callers receive Rust deprecation warnings (4338120).
+- `hdr-pu`, `compute_ssimulacra2_pu` and `compute_ssimulacra2_pu_with_config`: native HDR uses the standard APIs without the feature; PU21 remains available with its existing score definition. Local/path builds warn on feature enablement and callers receive Rust deprecation warnings (49c93ea).
 
 ### Added
-- Native PQ/HLG and linear HDR through the existing comparison, cached-reference and spatial-map APIs, with BT.709/BT.2020/Display P3 conversion and explicit luminance anchors; native HDR frontends require whole-image evaluation (289d1ab0).
-- `compute_ssimulacra2_maps` / `compute_ssimulacra2_maps_with_config` with `Ssimulacra2Maps` / `Ssimulacra2ScaleMaps`: the per-scale, per-channel SSIM-error, edge-artifact and detail-lost terms the score pools. Opt-in; the score is bit-identical to the score-only path. Strip evaluation is refused for maps (54fabca).
-- `Ssimulacra2Reference::compare_with_maps` / `compare_with_maps_with_config`: the same maps against a cached reference, bit-identical to the cold path (encoded, sub-8, alpha and linear inputs; both kernels). `Ssimulacra2Maps::diffmap`: one full-resolution map whose per-pixel shares decompose the score's weighted L1/L4 aggregates, so its mean is the weighted sum the score transforms (score rebuilt from the mean within 8.3e-8 on four fixtures). `Ssimulacra2Maps` gains `width`/`height` (input size) (54fabca).
-- `VERSION`, the crate version, for score provenance (54fabca).
+- Native PQ/HLG and linear HDR through the existing comparison, cached-reference and spatial-map APIs, with BT.709/BT.2020/Display P3 conversion and explicit luminance anchors; native HDR frontends require whole-image evaluation (48ceb607).
+- `compute_ssimulacra2_maps` / `compute_ssimulacra2_maps_with_config` with `Ssimulacra2Maps` / `Ssimulacra2ScaleMaps`: the per-scale, per-channel SSIM-error, edge-artifact and detail-lost terms the score pools. Opt-in; the score is bit-identical to the score-only path. Strip evaluation is refused for maps (242497f).
+- `Ssimulacra2Reference::compare_with_maps` / `compare_with_maps_with_config`: the same maps against a cached reference, bit-identical to the cold path (encoded, sub-8, alpha and linear inputs; both kernels). `Ssimulacra2Maps::diffmap`: one full-resolution map whose per-pixel shares decompose the score's weighted L1/L4 aggregates, so its mean is the weighted sum the score transforms (score rebuilt from the mean within 8.3e-8 on four fixtures). `Ssimulacra2Maps` gains `width`/`height` (input size) (242497f).
+- `VERSION`, the crate version, for score provenance (242497f).
 
 ### Fixed
-- Preserve pinned HLG grayscale power rounding on macOS ARM with a private portable kernel (837289a2).
-- Composite linear alpha in its input domain before color conversion (289d1ab0).
-- Match the reference's separately rounded SSIM mean-error multiply/subtract; some SDR, native HDR and PU21 scores change in their low bits (b722d72f).
-- Preserve native HDR signed-zero behavior and reject alpha metadata on layouts without stored alpha channels (9fe8cc47).
+- Preserve pinned HLG grayscale power rounding on macOS ARM with a private portable kernel (6812c696).
+- Composite linear alpha in its input domain before color conversion (48ceb607).
+- Match the reference's separately rounded SSIM mean-error multiply/subtract; some SDR, native HDR and PU21 scores change in their low bits (14c78a68).
+- Preserve native HDR signed-zero behavior and reject alpha metadata on layouts without stored alpha channels (3bb5a557).
 
 ### Changed
-- Document pinned Cloudinary native HDR compatibility and libjxl ICC/cICP interpretation differences with controlled, unchanged-pixel comparisons (6ddc9e6).
-- Decode grayscale HLG once before RGB expansion, preserving the reference's bits (28b737ce).
-- Retain the bundled libjxl BSD-3-Clause notice for the HDR color port and record the combined package license expression (fad47d52).
+- Document pinned Cloudinary native HDR compatibility and libjxl ICC/cICP interpretation differences with controlled, unchanged-pixel comparisons (d5f2f09).
+- Decode grayscale HLG once before RGB expansion, preserving the reference's bits (ce735008).
+- Retain the bundled libjxl BSD-3-Clause notice for the HDR color port and record the combined package license expression (83bec0c0).
 
 ## [0.9.0] - 2026-10-12
 
@@ -41,8 +41,8 @@ remains as a historical development snapshot; it was not published to crates.io.
 
 ### Breaking changes
 
-- Replace the released input traits and entry-point variants with `PixelSlice` and config-driven calls (84b9cf81).
-- Make configuration structs non-exhaustive and gate kernel access behind `unstable-internals` (cb966fd6).
+- Replace the released input traits and entry-point variants with `PixelSlice` and config-driven calls (7fc0e6be).
+- Make configuration structs non-exhaustive and gate kernel access behind `unstable-internals` (6db4ac0b).
 
 ### Migration guide
 
@@ -75,11 +75,11 @@ remains as a historical development snapshot; it was not published to crates.io.
 **Descriptor gating.** PQ/HLG transfers, narrow signal range, non-BT.709 primaries, and unmapped layouts error with `Ssimulacra2Error::UnsupportedInput` instead of being silently mis-scored — convert via `zenpixels-convert` upstream, or use the PU21 path (`hdr-pu`).
 
 ### Added
-- `zenpixels` mandatory dep; `PixelSlice`/`PixelBuffer`/`PixelDescriptor`/`TransferFunction` re-exported. (84b9cf81)
-- `Ssimulacra2Config::{strip, stop}` + `StripConfig`; `Ssimulacra2Config::strips(h)` / `.with_stop(&token)` conveniences. (84b9cf81)
-- Alpha everywhere: RGBA/BGRA/RGBX/BGRX/GrayA layouts; premultiplied alpha un-multiplied on ingest; straight alpha composited onto the reference's 0.1/0.9 dual backgrounds — including cached (`Ssimulacra2Reference`) and linear-f32 inputs. (84b9cf81)
-- `hdr-pu` feature: `compute_ssimulacra2_pu` — PU21 `banding_glare` replaces the cube-root on absolute-nits planes. Accepts `Linear` f32 (cd/m²) plus `Pq`/`Hlg` u8/u16/f32 descriptors (EOTF-decoded internally; BT.2100 system-gamma 1.2 at a 1000-nit display for HLG). Scores are not comparable to SDR scores. Alpha composites at 20/200 cd/m². (84b9cf81)
-- `Ssimulacra2Error::{Cancelled, UnsupportedInput}`; `Ssimulacra2Error` is `#[non_exhaustive]`. (84b9cf81)
+- `zenpixels` mandatory dep; `PixelSlice`/`PixelBuffer`/`PixelDescriptor`/`TransferFunction` re-exported. (7fc0e6be)
+- `Ssimulacra2Config::{strip, stop}` + `StripConfig`; `Ssimulacra2Config::strips(h)` / `.with_stop(&token)` conveniences. (7fc0e6be)
+- Alpha everywhere: RGBA/BGRA/RGBX/BGRX/GrayA layouts; premultiplied alpha un-multiplied on ingest; straight alpha composited onto the reference's 0.1/0.9 dual backgrounds — including cached (`Ssimulacra2Reference`) and linear-f32 inputs. (7fc0e6be)
+- `hdr-pu` feature: `compute_ssimulacra2_pu` — PU21 `banding_glare` replaces the cube-root on absolute-nits planes. Accepts `Linear` f32 (cd/m²) plus `Pq`/`Hlg` u8/u16/f32 descriptors (EOTF-decoded internally; BT.2100 system-gamma 1.2 at a 1000-nit display for HLG). Scores are not comparable to SDR scores. Alpha composites at 20/200 cd/m². (7fc0e6be)
+- `Ssimulacra2Error::{Cancelled, UnsupportedInput}`; `Ssimulacra2Error` is `#[non_exhaustive]`. (7fc0e6be)
 
 ### Changed
 - `pipeline` module is private by default and exposed by `unstable-internals` for conformance tooling — internals are version-locked and unstable. `XybFlavor::{CubeRootHi,CubeRootLo}` exist as divergence-probe knobs only (measured: no scoring benefit; the near-99 flat-field sawtooth is structural LUT-step geometry, not cbrt error — see `examples/flat_probe.rs`).
@@ -87,13 +87,13 @@ remains as a historical development snapshot; it was not published to crates.io.
 
 
 ### Fixed
-- Restore strict Rust 1.99 lint compatibility and require magetypes 0.9.30 (4d66e3a).
-- Preserve fused SIMD arithmetic on WASM and scalar emulation without relaxing conformance assertions (dfd9bc1c).
+- Restore strict Rust 1.99 lint compatibility and require magetypes 0.9.30 (60fa136).
+- Preserve fused SIMD arithmetic on WASM and scalar emulation without relaxing conformance assertions (ced2337a).
 - Cancellation polling now reaches inside the pipeline's expensive passes — the `stop` token is checked between row chunks in `linearize`/`composite_linear`, per channel and between row/column blocks in the recursive-Gaussian blurs (scalar and SIMD), between pixel chunks in the fused SSIM/edge-diff maps, and at every scale-loop boundary. Measured on a 2048×2048 RGB8 pair: worst inter-poll gap 456 ms → 26 ms, score bit-identical. Checks sit outside per-pixel loops and behind `Stop::may_stop()` (`Option<&dyn Stop>`), so `Unstoppable` stays free of vtable calls.
-- Decode HDR RGB channel sizes, BGR order, strided alpha, and premultiplied grayscale correctly (afe14b1f).
-- Reject original dimension mismatches before padding, honor cached backend/cancellation options, and reject unsupported options (cb966fd6).
-- Composite HDR backgrounds in nits and use both backgrounds when only the distorted image has alpha (cb966fd6).
-- Expand integer grayscale correctly and preserve RGB8 conversion for fully opaque RGBA8 pixels (cb966fd6).
+- Decode HDR RGB channel sizes, BGR order, strided alpha, and premultiplied grayscale correctly (5ce7dbd6).
+- Reject original dimension mismatches before padding, honor cached backend/cancellation options, and reject unsupported options (6db4ac0b).
+- Composite HDR backgrounds in nits and use both backgrounds when only the distorted image has alpha (6db4ac0b).
+- Expand integer grayscale correctly and preserve RGB8 conversion for fully opaque RGBA8 pixels (6db4ac0b).
 
 Previous-engine development measurements and implementation notes are preserved
 in [the historical record](docs/history/pre-pixelslice-development.md).
@@ -104,7 +104,7 @@ in [the historical record](docs/history/pre-pixelslice-development.md).
 
 ### Removed
 
-- **`compute_frame_ssimulacra2` and `compute_frame_ssimulacra2_with_config`** (deprecated since 0.8.0). Migration: `compute_ssimulacra2` / `compute_ssimulacra2_with_config`, which take `ToLinearRgb` inputs — including `Yuv`, which is new in this release (see below) (68c22ee)
+- **`compute_frame_ssimulacra2` and `compute_frame_ssimulacra2_with_config`** (deprecated since 0.8.0). Migration: `compute_ssimulacra2` / `compute_ssimulacra2_with_config`, which take `ToLinearRgb` inputs — including `Yuv`, which is new in this release (see below) (4e5d42c)
 
   One consumer in the zen workspace calls them: `zenjpeg/tests/bundled/edge_tile_ssim2_comparison.rs`, in a `#[ignore]`d test behind `#[allow(deprecated)]`. It is **not broken by this release** — zenjpeg requires `fast-ssim2 = "0.8.0"`, which does not resolve to 0.9.0 — but it will need one line changed whenever that requirement is widened: it passes two `LinearRgbImage`s, which implement `ToLinearRgb`, so `compute_frame_ssimulacra2(a, b)` becomes `compute_ssimulacra2(a, b)` and the `#[allow(deprecated)]` goes. (An earlier ablation report said no workspace consumer used them; that was wrong.)
 
@@ -112,7 +112,7 @@ in [the historical record](docs/history/pre-pixelslice-development.md).
 
 ### Changed
 
-- **BREAKING: `ToLinearRgb` conversion is fallible.** The required method is now `try_to_linear_rgb(&self) -> Result<LinearRgbImage, Ssimulacra2Error>`, and the provided buffer-reusing method is `try_into_linear_rgb(self)`. `to_linear_rgb` / `into_linear_rgb` are gone; **no infallible convenience method replaces them**, because a panicking provided method on a trait whose purpose is to stop panicking would defeat the change (68c22ee)
+- **BREAKING: `ToLinearRgb` conversion is fallible.** The required method is now `try_to_linear_rgb(&self) -> Result<LinearRgbImage, Ssimulacra2Error>`, and the provided buffer-reusing method is `try_into_linear_rgb(self)`. `to_linear_rgb` / `into_linear_rgb` are gone; **no infallible convenience method replaces them**, because a panicking provided method on a trait whose purpose is to stop panicking would defeat the change (4e5d42c)
 
   Migration — implementors:
   ```rust
@@ -127,30 +127,30 @@ in [the historical record](docs/history/pre-pixelslice-development.md).
 
   Why: the deleted `compute_frame_*` pair was bounded on `LinearRgb: TryFrom<T>`, which accepts `Yuv<u8>`, while its documented replacement was bounded on `ToLinearRgb`, for which no `Yuv` impl existed. The deprecated pair was therefore the only public YUV entry point and its migration note was false. YUV→linear RGB fails on ordinary caller-supplied colour signalling, so a `ToLinearRgb for Yuv` impl built on an infallible trait would have had to panic — turning a recoverable `Err` into an abort. Making fallibility the primitive removes that temptation everywhere.
 
-- **BREAKING: `Ssimulacra2Error` is `#[non_exhaustive]` and gained `Cancelled(enough::StopReason)`.** Downstream `match` arms need a wildcard `_ =>`. Shipped with the cooperative-cancellation API below (742ea99)
-- **Zero-sized inputs are `Err(Ssimulacra2Error::InvalidImageSize)` instead of a panic.** Every `ToLinearRgb` impl now builds through `LinearRgbImage::try_new`; previously a 0-dimension `ImgRef` panicked inside `LinearRgbImage::new`. `InvalidImageSize`'s documentation now covers both this and the sub-8×8 strip case (68c22ee)
+- **BREAKING: `Ssimulacra2Error` is `#[non_exhaustive]` and gained `Cancelled(enough::StopReason)`.** Downstream `match` arms need a wildcard `_ =>`. Shipped with the cooperative-cancellation API below (5e92b1f)
+- **Zero-sized inputs are `Err(Ssimulacra2Error::InvalidImageSize)` instead of a panic.** Every `ToLinearRgb` impl now builds through `LinearRgbImage::try_new`; previously a 0-dimension `ImgRef` panicked inside `LinearRgbImage::new`. `InvalidImageSize`'s documentation now covers both this and the sub-8×8 strip case (4e5d42c)
 
 ### Added
 
-- **`ToLinearRgb` for `yuvxyb::Yuv<T>` and `&yuvxyb::Yuv<T>`** (`T: yuvxyb::Pixel`, i.e. `u8` and `u16` — its only implementors), so planar YUV straight off a decoder is a first-class input to `compute_ssimulacra2`, `Ssimulacra2Reference` and the strip APIs. Unconvertible colour signalling returns `Err(Ssimulacra2Error::LinearRgbConversionFailed)`; verified reachable in yuvxyb 0.5.0 for H.273 MC=3 (`Reserved`) and MC=12 (`ChromaticityDerivedNonConstantLuminance`). `MatrixCoefficients::Unspecified` is *not* one of them — `Yuv::new` rewrites it — and neither is `ICtCp`, which converts fine against BT.709/BT.2020 primaries (68c22ee, e586b8e)
-- **`ToLinearRgb` for `yuvxyb::Xyb`** — infallible, and the input type the crate's own `test_ssimulacra2` uses (68c22ee)
-- `input.rs::yuv_tests` — six tests covering the YUV path: bit-for-bit agreement with `yuvxyb`'s own conversion, owned-vs-borrowed equivalence through a generic bound, unsupported matrix coefficients as `Err` on both impls, propagation through `compute_ssimulacra2`, identical frames scoring 100, and the `Rgb` ST428 regression below (68c22ee)
-- Cooperative cancellation across every slow path: `compute_ssimulacra2_with_stop` / `compute_ssimulacra2_strip_with_stop` (one-shot), and on `Ssimulacra2Reference` the warm-reference batch paths `compare_with_stop` / `compare_with_and_stop` (zero-alloc, reuses a `CompareContext`) and the cached-ref strip paths `compare_strip_with_stop` / `compare_strip_with_config_and_stop`. All take a `&dyn enough::Stop` token and return `Err(Ssimulacra2Error::Cancelled)` if cancelled; the token is checked at the per-scale / per-strip outer-loop boundary — never per-pixel. The existing non-`_stop` methods delegate with `enough::Unstoppable` (unchanged behavior) (742ea99)
-- `examples/photo_parity.rs` — C++ parity on real photographic content (codec-corpus: CID22, KADID-10k, gb82, CLIC2025) across four sizes and six distortion families, 576 pairs. The compiled-in reference table is entirely synthetic and 40 of its 66 cases compare an image against *itself*, which every implementation scores exactly 100.0; this measures the thing that table cannot (dccb0e9)
-- `examples/parity_report.rs` — **signed** per-case delta against the C++ binary for both backends. `tests/reference_parity.rs` asserts only `|error| <= tolerance`, which cannot distinguish symmetric FP noise from a one-directional bias (dccb0e9)
-- `examples/flat_field_probe.rs` — sweeps texture amplitude to show how much of a `uniform_shift` disagreement is flat-field degeneracy (dccb0e9)
-- `src/cpp_parity_diag.rs` (test-only) — per-stage diagnostics with swappable cube root (ours-f32 / ours-f64 / a verbatim transliteration of jpegli's `CubeRootAndAdd`) and swappable horizontal Gaussian (sequential / jpegli's 4-unrolled / f64 reference), so a divergence can be localised to a stage instead of guessed at from the final score (dccb0e9)
-- `tests/simd_consistency.rs`: `dispatched_kernels_are_bit_identical_across_tiers` (bit-identity, not a tolerance) and `blur_tier_divergence_is_bounded` (1e-5 per blurred sample). The end-to-end tier check now partitions combinations by blur-equivalence class, so combinations with an identical blur are held to 1e-4 instead of the old blanket 0.5 (dccb0e9)
-- `fast-ssim2/dev/testcases.rs` — one copy of the synthetic-case generators, `include!`d by `capture_cpp_reference`, `parity_report` and `reference_parity`. Those three previously carried hand-synchronised copies, with a comment in the test reading "must match capture_cpp_reference.rs exactly" (dccb0e9)
+- **`ToLinearRgb` for `yuvxyb::Yuv<T>` and `&yuvxyb::Yuv<T>`** (`T: yuvxyb::Pixel`, i.e. `u8` and `u16` — its only implementors), so planar YUV straight off a decoder is a first-class input to `compute_ssimulacra2`, `Ssimulacra2Reference` and the strip APIs. Unconvertible colour signalling returns `Err(Ssimulacra2Error::LinearRgbConversionFailed)`; verified reachable in yuvxyb 0.5.0 for H.273 MC=3 (`Reserved`) and MC=12 (`ChromaticityDerivedNonConstantLuminance`). `MatrixCoefficients::Unspecified` is *not* one of them — `Yuv::new` rewrites it — and neither is `ICtCp`, which converts fine against BT.709/BT.2020 primaries (4e5d42c, ff514ce)
+- **`ToLinearRgb` for `yuvxyb::Xyb`** — infallible, and the input type the crate's own `test_ssimulacra2` uses (4e5d42c)
+- `input.rs::yuv_tests` — six tests covering the YUV path: bit-for-bit agreement with `yuvxyb`'s own conversion, owned-vs-borrowed equivalence through a generic bound, unsupported matrix coefficients as `Err` on both impls, propagation through `compute_ssimulacra2`, identical frames scoring 100, and the `Rgb` ST428 regression below (4e5d42c)
+- Cooperative cancellation across every slow path: `compute_ssimulacra2_with_stop` / `compute_ssimulacra2_strip_with_stop` (one-shot), and on `Ssimulacra2Reference` the warm-reference batch paths `compare_with_stop` / `compare_with_and_stop` (zero-alloc, reuses a `CompareContext`) and the cached-ref strip paths `compare_strip_with_stop` / `compare_strip_with_config_and_stop`. All take a `&dyn enough::Stop` token and return `Err(Ssimulacra2Error::Cancelled)` if cancelled; the token is checked at the per-scale / per-strip outer-loop boundary — never per-pixel. The existing non-`_stop` methods delegate with `enough::Unstoppable` (unchanged behavior) (5e92b1f)
+- `examples/photo_parity.rs` — C++ parity on real photographic content (codec-corpus: CID22, KADID-10k, gb82, CLIC2025) across four sizes and six distortion families, 576 pairs. The compiled-in reference table is entirely synthetic and 40 of its 66 cases compare an image against *itself*, which every implementation scores exactly 100.0; this measures the thing that table cannot (3b9e493)
+- `examples/parity_report.rs` — **signed** per-case delta against the C++ binary for both backends. `tests/reference_parity.rs` asserts only `|error| <= tolerance`, which cannot distinguish symmetric FP noise from a one-directional bias (3b9e493)
+- `examples/flat_field_probe.rs` — sweeps texture amplitude to show how much of a `uniform_shift` disagreement is flat-field degeneracy (3b9e493)
+- `src/cpp_parity_diag.rs` (test-only) — per-stage diagnostics with swappable cube root (ours-f32 / ours-f64 / a verbatim transliteration of jpegli's `CubeRootAndAdd`) and swappable horizontal Gaussian (sequential / jpegli's 4-unrolled / f64 reference), so a divergence can be localised to a stage instead of guessed at from the final score (3b9e493)
+- `tests/simd_consistency.rs`: `dispatched_kernels_are_bit_identical_across_tiers` (bit-identity, not a tolerance) and `blur_tier_divergence_is_bounded` (1e-5 per blurred sample). The end-to-end tier check now partitions combinations by blur-equivalence class, so combinations with an identical blur are held to 1e-4 instead of the old blanket 0.5 (3b9e493)
+- `fast-ssim2/dev/testcases.rs` — one copy of the synthetic-case generators, `include!`d by `capture_cpp_reference`, `parity_report` and `reference_parity`. Those three previously carried hand-synchronised copies, with a comment in the test reading "must match capture_cpp_reference.rs exactly" (3b9e493)
 
 ### Fixed
-- **`SimdImpl::Scalar` and `SimdImpl::Simd` computed different metrics, not the same metric at different speeds.** `SimdImpl::Scalar` routed the XYB conversion through `yuvxyb`, whose cube root is two Newton steps in f64 (0.50 ulp), while `SimdImpl::Simd` used two Halley steps in f32 (1.75 ulp). SSIMULACRA2 divides a blur residual of ~5e-7 by `kC2 = 9e-4` and rectifies the result with `max(d, 0)`, so it amplifies a ~1e-7 input difference by ~1e6: measured over 576 real photographic pairs the two backends disagreed by up to **0.879** on the 0..100 scale. `tests/simd_consistency.rs` carried a 0.5 tolerance and synthetic images that never provoked it. Both backends now share one cube root and one operation order (`xyb_simd::linear_rgb_to_xyb_scalar`); the same corpus now measures a maximum disagreement of **2.6e-7**. Agreement with the C++ binary is unchanged (mean |delta| 0.0244 → 0.0239) (82d9da8)
-- **Within `linear_rgb_to_xyb_simd`, a plane's last seven pixels were converted with different arithmetic than the rest of it** — the `len % 8` remainder used the f64 cube root while the vectorised body used the f32 one. Both now use `cbrtf_halley_f32` (82d9da8)
-- **`edge_diff_map`'s SIMD kernel lost the whole signal on smooth content.** It computed `d1 = (1 + diff2) / (1 + diff1) - 1` in f32, where the subtraction carries ~1 ulp of 1.0 (6e-8) of *absolute* error however small the true value is; on smooth content both diffs are ~1e-7, so `d1` was noise, and `max(d1, 0)` rectified it into a one-directional bias. Replaced with the algebraically identical, cancellation-free `(diff2 - diff1) / (1 + diff1)` in the vector body, its scalar remainder (which previously used a *third* formulation, in f64) and the scalar kernel (82d9da8)
-- **Fusion-sensitive expressions removed from the dispatched kernels, which were not arch-consistent.** `magetypes` lowers `mul_add` to a real FMA on NEON/AVX2/AVX-512 but to `a * b + c` on wasm128 and on its scalar polyfill, so the opsin matrix and the SSIM' `num_m` term returned different values on any target without AVX2/NEON — 1.79e-7 in the XYB output, amplified to **0.085** end-to-end. Both are now written unfused (which also matches the C++ reference, whose `SSIMMap` writes `num_m` unfused). All four dispatched kernels are now bit-identical across every archmage tier permutation. The recursive Gaussian's `MUL_PREV` step is deliberately left fused because the reference fuses it; unfusing it was implemented, measured and rejected — see `benchmarks/cpp_parity_2026-08-31.md` (82d9da8, db1873d)
-- **`ToLinearRgb for yuvxyb::Rgb` could abort the process on a valid image.** Its non-sRGB arm unwrapped `LinearRgb::try_from` with `.expect("Rgb to LinearRgb conversion should not fail")`. It does fail: H.273 TC=17 (`ST428`, digital cinema) — and TC=0/3 `Reserved0`/`Reserved` and TC=12 `BT1361E` — have no `to_linear` in yuvxyb, so an ST428-tagged image panicked instead of returning an error. Now `Err(Ssimulacra2Error::LinearRgbConversionFailed)`, with a regression test (68c22ee)
-- `Blur`'s doc claimed the scalar path was an "f64 IIR baseline (most accurate)". It has always been f32 (82d9da8)
-- **Pushes to `main` now cancel their superseded CI runs.** `ci.yml` keyed its concurrency group on `${{ github.head_ref || github.run_id }}`. `github.head_ref` is populated only for `pull_request` events, so on a push it was empty and the group fell through to `github.run_id` — unique per run, so no two pushes ever shared a group and `cancel-in-progress` could never fire. Every push started a full matrix that ran to completion even when several commits landed seconds apart. Now keyed on `${{ github.ref }}`, which is set for both event types (`refs/heads/main` on push, `refs/pull/N/merge` on a PR), so PR cancellation is unchanged and consecutive pushes supersede each other (db1c7dc)
+- **`SimdImpl::Scalar` and `SimdImpl::Simd` computed different metrics, not the same metric at different speeds.** `SimdImpl::Scalar` routed the XYB conversion through `yuvxyb`, whose cube root is two Newton steps in f64 (0.50 ulp), while `SimdImpl::Simd` used two Halley steps in f32 (1.75 ulp). SSIMULACRA2 divides a blur residual of ~5e-7 by `kC2 = 9e-4` and rectifies the result with `max(d, 0)`, so it amplifies a ~1e-7 input difference by ~1e6: measured over 576 real photographic pairs the two backends disagreed by up to **0.879** on the 0..100 scale. `tests/simd_consistency.rs` carried a 0.5 tolerance and synthetic images that never provoked it. Both backends now share one cube root and one operation order (`xyb_simd::linear_rgb_to_xyb_scalar`); the same corpus now measures a maximum disagreement of **2.6e-7**. Agreement with the C++ binary is unchanged (mean |delta| 0.0244 → 0.0239) (efaa961)
+- **Within `linear_rgb_to_xyb_simd`, a plane's last seven pixels were converted with different arithmetic than the rest of it** — the `len % 8` remainder used the f64 cube root while the vectorised body used the f32 one. Both now use `cbrtf_halley_f32` (efaa961)
+- **`edge_diff_map`'s SIMD kernel lost the whole signal on smooth content.** It computed `d1 = (1 + diff2) / (1 + diff1) - 1` in f32, where the subtraction carries ~1 ulp of 1.0 (6e-8) of *absolute* error however small the true value is; on smooth content both diffs are ~1e-7, so `d1` was noise, and `max(d1, 0)` rectified it into a one-directional bias. Replaced with the algebraically identical, cancellation-free `(diff2 - diff1) / (1 + diff1)` in the vector body, its scalar remainder (which previously used a *third* formulation, in f64) and the scalar kernel (efaa961)
+- **Fusion-sensitive expressions removed from the dispatched kernels, which were not arch-consistent.** `magetypes` lowers `mul_add` to a real FMA on NEON/AVX2/AVX-512 but to `a * b + c` on wasm128 and on its scalar polyfill, so the opsin matrix and the SSIM' `num_m` term returned different values on any target without AVX2/NEON — 1.79e-7 in the XYB output, amplified to **0.085** end-to-end. Both are now written unfused (which also matches the C++ reference, whose `SSIMMap` writes `num_m` unfused). All four dispatched kernels are now bit-identical across every archmage tier permutation. The recursive Gaussian's `MUL_PREV` step is deliberately left fused because the reference fuses it; unfusing it was implemented, measured and rejected — see `benchmarks/cpp_parity_2026-08-31.md` (efaa961, b41e382)
+- **`ToLinearRgb for yuvxyb::Rgb` could abort the process on a valid image.** Its non-sRGB arm unwrapped `LinearRgb::try_from` with `.expect("Rgb to LinearRgb conversion should not fail")`. It does fail: H.273 TC=17 (`ST428`, digital cinema) — and TC=0/3 `Reserved0`/`Reserved` and TC=12 `BT1361E` — have no `to_linear` in yuvxyb, so an ST428-tagged image panicked instead of returning an error. Now `Err(Ssimulacra2Error::LinearRgbConversionFailed)`, with a regression test (4e5d42c)
+- `Blur`'s doc claimed the scalar path was an "f64 IIR baseline (most accurate)". It has always been f32 (efaa961)
+- **Pushes to `main` now cancel their superseded CI runs.** `ci.yml` keyed its concurrency group on `${{ github.head_ref || github.run_id }}`. `github.head_ref` is populated only for `pull_request` events, so on a push it was empty and the group fell through to `github.run_id` — unique per run, so no two pushes ever shared a group and `cancel-in-progress` could never fire. Every push started a full matrix that ran to completion even when several commits landed seconds apart. Now keyed on `${{ github.ref }}`, which is set for both event types (`refs/heads/main` on push, `refs/pull/N/merge` on a PR), so PR cancellation is unchanged and consecutive pushes supersede each other (3a85ef8)
 
 ### Performance
 
@@ -168,7 +168,7 @@ Measured on x86_64 (Ryzen 9 7900X, Zen 4), `nice -n 19 ionice -c 3 cargo bench -
 | `ssimulacra2_rgb_3840x2160` | 1.31 s | 1.31 s | 1.31 s | flat |
 | `blur` | 5.4 ms | 5.5 ms | — | flat |
 
-An earlier v0.8.2-vs-`f56991e` comparison on this host read `ssimulacra2_320x240` at 8.5 / 8.1 ms and looked like a +8–9% regression at the smallest YUV size. **It does not reproduce, and it is not established by the data**: the 0.9.0 build alone spans 7.5–8.2 ms across three runs of the identical binary, so a 0.7 ms band is run-to-run spread on one build, not an effect of a code change. zenbench reports `0 rounds` on every case here — it never completes its round budget — and 320×240 is the only benchmark short enough (7–8 ms/iter) for that to dominate the mean. Every other case reproduces to ≤0.3% across runs *and* across builds; 4K sits ~0.5% above v0.8.2's single sample, inside its own spread.
+An earlier v0.8.2-vs-`62f0540` comparison on this host read `ssimulacra2_320x240` at 8.5 / 8.1 ms and looked like a +8–9% regression at the smallest YUV size. **It does not reproduce, and it is not established by the data**: the 0.9.0 build alone spans 7.5–8.2 ms across three runs of the identical binary, so a 0.7 ms band is run-to-run spread on one build, not an effect of a code change. zenbench reports `0 rounds` on every case here — it never completes its round budget — and 320×240 is the only benchmark short enough (7–8 ms/iter) for that to dominate the mean. Every other case reproduces to ≤0.3% across runs *and* across builds; 4K sits ~0.5% above v0.8.2's single sample, inside its own spread.
 
 No per-call fixed-overhead figure is claimed. Establishing one needs an `α + β·pixels` fit over ≥4 sizes on a build where zenbench completes its rounds; that has not been done.
 
@@ -190,21 +190,21 @@ Not measured on aarch64.
 Two further source-compatible-but-visible changes that no lint fires on: `Ssimulacra2Error::Cancelled` was added (covered by the `#[non_exhaustive]` failure above), and `yuvxyb::Hsl` — reachable as an input through the old `LinearRgb: TryFrom<T>` bound — is **no longer accepted**. Nothing in the workspace used it; convert with `yuvxyb::LinearRgb::from(hsl)` and pass the result.
 
 ### Documentation
-- `benchmarks/cpp_parity_2026-08-31.md` — full C++ parity and cross-tier measurement record (aarch64/M4 Pro, jpeg-xl 0.12.0 reference binary): why the `uniform_shift` reference cases disagree, why that disagreement is one-directional, real-photo agreement, tier maxima, and the 0.7.1-vs-0.8.2 version comparison (dccb0e9, db1873d)
-- `tests/reference_parity.rs`: replaced the `uniform_shift` tolerance justification. It read "different FP rounding in SIMD paths", which was wrong twice — the two backends agree there to ~1e-8, and the disagreement is with the reference and is one-directional (18 of 20 cases positive, mean +0.408). The real cause, and the measurements behind it, are now in the comment (dccb0e9, f7220c9)
-- README: documented the cooperative-cancellation API (the `*_with_stop` variants were shipped but never appeared in the README — found via an insulated external-developer usability test), the flat-`Vec<u8>` → `ImgVec` on-ramp in the Quick Start, the `f64` score type, the no-`[u8; 4]`/alpha note, and the strip API signatures + strip-height semantics (093aa6f)
-- README overhaul to the zen-family conventions: canonical badge row (dropped `branch=` and the codecov badge, `license` → in-page anchor), rendered crosslink footer, credit to the SSIMULACRA2 authors (Cloudinary / libjxl) alongside the rust-av port, and a split crates.io README (`README.crates.md`, generated; `readme` now points at it). Replaced the unverifiable "vs upstream crate" speedup table with measured, committed scalar-vs-SIMD / batch figures + repro, and added `benchmarks/README.md` methodology (c6fd462, 585006c, f6af3af)
+- `benchmarks/cpp_parity_2026-08-31.md` — full C++ parity and cross-tier measurement record (aarch64/M4 Pro, jpeg-xl 0.12.0 reference binary): why the `uniform_shift` reference cases disagree, why that disagreement is one-directional, real-photo agreement, tier maxima, and the 0.7.1-vs-0.8.2 version comparison (3b9e493, b41e382)
+- `tests/reference_parity.rs`: replaced the `uniform_shift` tolerance justification. It read "different FP rounding in SIMD paths", which was wrong twice — the two backends agree there to ~1e-8, and the disagreement is with the reference and is one-directional (18 of 20 cases positive, mean +0.408). The real cause, and the measurements behind it, are now in the comment (3b9e493, 425a2c0)
+- README: documented the cooperative-cancellation API (the `*_with_stop` variants were shipped but never appeared in the README — found via an insulated external-developer usability test), the flat-`Vec<u8>` → `ImgVec` on-ramp in the Quick Start, the `f64` score type, the no-`[u8; 4]`/alpha note, and the strip API signatures + strip-height semantics (c30e16b)
+- README overhaul to the zen-family conventions: canonical badge row (dropped `branch=` and the codecov badge, `license` → in-page anchor), rendered crosslink footer, credit to the SSIMULACRA2 authors (Cloudinary / libjxl) alongside the rust-av port, and a split crates.io README (`README.crates.md`, generated; `readme` now points at it). Replaced the unverifiable "vs upstream crate" speedup table with measured, committed scalar-vs-SIMD / batch figures + repro, and added `benchmarks/README.md` methodology (c1bdc6c, 585006c, 96f7975)
 
 ## [0.8.2] - 2026-06-10
 
 ### Added
-- Sub-8px inputs are reflect(mirror)-padded up to the metric's 8px pyramid floor instead of returning `InvalidImageSize`: `compute_ssimulacra2` / `compute_ssimulacra2_with_config` now score images down to 1×1 (identical pairs still score 100) (480df7e)
-- `Ssimulacra2Reference` applies the same sub-8px reflect-padding, so the batch path accepts the same inputs as the one-shot path and produces identical scores; `width()`/`height()` report the caller-supplied (pre-padding) dimensions and mismatched pre-padding dimensions are still rejected. Strip APIs intentionally keep the ≥8×8 requirement (54df4683)
-- Experimental `hdr-pu` feature: `compute_ssimulacra2_pu_nits` scores HDR content using the PU21 (banding_glare) encoding in place of the cube-root opsin nonlinearity; input is absolute-luminance linear RGB in cd/m². Validated on UPIQ HDR (380 pairs, SROCC 0.7044; see imazen/zenmetrics#25) (35f198af)
-- CI now lints (`clippy -D warnings`) and tests the non-default `hdr-pu` feature on the Linux clippy job, so the feature-gated path is exercised on every push (f987fc1c)
+- Sub-8px inputs are reflect(mirror)-padded up to the metric's 8px pyramid floor instead of returning `InvalidImageSize`: `compute_ssimulacra2` / `compute_ssimulacra2_with_config` now score images down to 1×1 (identical pairs still score 100) (7d7b5b0)
+- `Ssimulacra2Reference` applies the same sub-8px reflect-padding, so the batch path accepts the same inputs as the one-shot path and produces identical scores; `width()`/`height()` report the caller-supplied (pre-padding) dimensions and mismatched pre-padding dimensions are still rejected. Strip APIs intentionally keep the ≥8×8 requirement (41193b53)
+- Experimental `hdr-pu` feature: `compute_ssimulacra2_pu_nits` scores HDR content using the PU21 (banding_glare) encoding in place of the cube-root opsin nonlinearity; input is absolute-luminance linear RGB in cd/m². Validated on UPIQ HDR (380 pairs, SROCC 0.7044; see imazen/zenmetrics#25) (8dd7554d)
+- CI now lints (`clippy -D warnings`) and tests the non-default `hdr-pu` feature on the Linux clippy job, so the feature-gated path is exercised on every push (158a87de)
 
 ### Changed
-- Vectorised the recursive-Gaussian blur **horizontal pass** across rows (8 rows per SIMD lane group, one row per lane), mirroring the across-columns trick the vertical pass already uses. Bit-identical output to the scalar path — the SIMD IIR replicates the scalar op order exactly. Measured on Neoverse-N1 (where the scalar per-row recurrence was ~50% of the blur kernel): blur-only +9–12%, full SSIMULACRA2 +3.6–9.5% (`ssimulacra2_1920x1080` 540.9 → 503.0 ms). x86 (AVX2) unaffected — blur was already well-vectorised there (87e06d5)
+- Vectorised the recursive-Gaussian blur **horizontal pass** across rows (8 rows per SIMD lane group, one row per lane), mirroring the across-columns trick the vertical pass already uses. Bit-identical output to the scalar path — the SIMD IIR replicates the scalar op order exactly. Measured on Neoverse-N1 (where the scalar per-row recurrence was ~50% of the blur kernel): blur-only +9–12%, full SSIMULACRA2 +3.6–9.5% (`ssimulacra2_1920x1080` 540.9 → 503.0 ms). x86 (AVX2) unaffected — blur was already well-vectorised there (9ddef1b)
 
 ## [0.8.1] - 2026-05-27
 
@@ -215,13 +215,13 @@ Two further source-compatible-but-visible changes that no lint fires on: `Ssimul
 - Hidden `Ssimulacra2Reference::scale_planes` accessor returning a `ScalePlanesView` of the cached per-scale XYB-planar data; required by the strip walker to derive ref-side strip slices, marked `#[doc(hidden)]` because the representation is an implementation detail
 
 ### Added (from prior unreleased work)
-- `CompareContext` and `Ssimulacra2Reference::compare_with(&mut ctx, distorted)` — zero-allocation batch-comparison API. Pair with `reference.compare_context()`; subsequent calls reuse the working buffers (`mul`, `mu2`, `sigma2_sq`, `sigma12`, `img2_planar`, blur state) instead of allocating ~13 image-sized `Vec<f32>` planes per call. Measured 1.10–1.25× faster than `compare()` on the precompute benchmark at 256x256 / 512x512 / 1024x1024 / 1920x1080 (c419b3d)
+- `CompareContext` and `Ssimulacra2Reference::compare_with(&mut ctx, distorted)` — zero-allocation batch-comparison API. Pair with `reference.compare_context()`; subsequent calls reuse the working buffers (`mul`, `mu2`, `sigma2_sq`, `sigma12`, `img2_planar`, blur state) instead of allocating ~13 image-sized `Vec<f32>` planes per call. Measured 1.10–1.25× faster than `compare()` on the precompute benchmark at 256x256 / 512x512 / 1024x1024 / 1920x1080 (7e16710)
 - `LinearRgbImage::try_new` fallible constructor returning `LinearRgbImageError` for invalid dimensions or data length
 - `Ssimulacra2Error::ImageTooLarge` variant and public `MAX_IMAGE_PIXELS` constant (16384*16384) capping caller-supplied image size to prevent unbounded working-buffer allocation
 
 ### Changed
-- Skip per-channel SSIM and edge-difference work whose final-score weight is zero. Bit-identical to the prior path (the dropped contributions multiplied by zero downstream); reference-parity test passes across the C++ corpus including 64x64 cases where `scales_n < NUM_SCALES` makes `score()`'s linear WEIGHT walk shift in the layout. Lossless variant of Technique 2 from Kanetaka et al. IWAIT 2026, DOI 10.1117/12.3100969 (75e3234)
-- Hoist the 6 IIR-state vectors used by the SIMD vertical blur pass out of the per-call inner function and onto `SimdGaussian`, eliminating ~180 small `Vec<f32>` allocations per ssim2 frame (bc9d011)
+- Skip per-channel SSIM and edge-difference work whose final-score weight is zero. Bit-identical to the prior path (the dropped contributions multiplied by zero downstream); reference-parity test passes across the C++ corpus including 64x64 cases where `scales_n < NUM_SCALES` makes `score()`'s linear WEIGHT walk shift in the layout. Lossless variant of Technique 2 from Kanetaka et al. IWAIT 2026, DOI 10.1117/12.3100969 (e671231)
+- Hoist the 6 IIR-state vectors used by the SIMD vertical blur pass out of the per-call inner function and onto `SimdGaussian`, eliminating ~180 small `Vec<f32>` allocations per ssim2 frame (a133157)
 
 ### Fixed
 - `LinearRgbImage::new` now validates dimensions and data length at runtime (was `debug_assert_eq!` only) so release-mode misuse no longer constructs malformed images that panic deep in `From<LinearRgbImage> for yuvxyb::LinearRgb`
