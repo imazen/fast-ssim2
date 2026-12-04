@@ -17,7 +17,10 @@ mod weights;
 
 use enough::Stop;
 
-pub use precompute::Ssimulacra2Reference;
+pub use pipeline::precompute::Ssimulacra2Scratch;
+pub use precompute::{LinearRgbPlanes, Ssimulacra2Reference};
+#[cfg(feature = "zenpsy")]
+pub mod zenpsy;
 pub use spatial::{Ssimulacra2Maps, Ssimulacra2ScaleMaps};
 pub use strip::{HALO_ROWS_DEFAULT, MIN_STRIP_HEIGHT, StripConfig};
 pub use zenpixels::{PixelBuffer, PixelDescriptor, PixelSlice, TransferFunction};
@@ -149,6 +152,14 @@ impl<'a> Ssimulacra2Config<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Ssimulacra2Error {
+    /// Invalid planar geometry or nonfinite active samples.
+    #[error("Invalid planar input: {0}")]
+    InvalidPlanes(&'static str),
+
+    /// A fallible buffer reservation failed.
+    #[error("Buffer allocation failed")]
+    AllocationFailed,
+
     /// An option is invalid or unsupported by the selected operation.
     #[error("Invalid configuration: {0}")]
     InvalidConfiguration(&'static str),

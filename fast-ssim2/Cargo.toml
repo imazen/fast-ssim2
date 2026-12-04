@@ -39,7 +39,11 @@ linear-srgb = { version = "0.6.12", default-features = false, features = ["trans
 bytemuck = { version = "1.25.2", default-features = false }
 zenpixels = { version = ">=0.2.16, <0.4.0", default-features = false }
 
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "246b6db9a0221f6af575bf4f01b3b3403117bad7", features = ["implementer-helpers"], optional = true }
+
 [dev-dependencies]
+imgref = "1.12.0"
+rgb = "0.8.53"
 almost-enough = "0.4.5"
 image = "0.25.10"
 rand = "0.10.2"
@@ -63,6 +67,7 @@ features = ["imgref", "rayon", "hdr-pu"]
 
 [features]
 default = []
+zenpsy = ["dep:zenpsy-api"]
 # Development-only kernel access; no API stability guarantee.
 unstable-internals = []
 imgref = ["zenpixels/imgref"]  # ImgRef/ImgVec → PixelSlice conversions (rgb-crate pixel types)

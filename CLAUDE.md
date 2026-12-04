@@ -15,8 +15,9 @@ examples and [CHANGELOG.md](CHANGELOG.md) for migration details.
   The native HDR frontend and PU21 reject strips. Parallel strips without
   `rayon` return an explicit error.
 - `Ssimulacra2Reference` owns a full SDR or native HDR reference pyramid. Scalar/SIMD selection
-  and cancellation apply to construction and comparison. There is no reusable
-  zero-allocation comparison context; PU21 has no cached reference.
+  and cancellation apply to construction and comparison. Native opaque
+  linear-sRGB planar comparisons accept reusable candidate scratch;
+  PU21 has no cached reference.
 - Original dimensions must match before sub-8px reflect padding. Original and
   padded pixel counts are capped by `MAX_IMAGE_PIXELS`.
 - Strip processing bounds intermediate kernel buffers, not total memory:
@@ -126,3 +127,26 @@ Grayscale HLG now evaluates the inverse OETF once before expanding to RGB,
 matching the CMS's single-channel processing. The previous path evaluated
 identical channel samples three times. The 5,505,024-probe oracle, 648 frontend
 fixtures and full native score/cache/map audit pass with unchanged expectations.
+
+## Native planar and zenpsy ingress (2026-12-04)
+
+`LinearRgbPlanes` validates independent sample strides and finite active samples
+without reading padding. The native path requires 8×8 opaque SDR linear sRGB.
+`Ssimulacra2Scratch` retains candidate buffers; `release` drops their capacity.
+Region comparisons borrow the parent pyramid's XYB, means and variances without
+copying or recomputing reference planes. Origins/non-edge extents align to the
+region's active dyadic scales; candidate blur boundaries remain local. This is
+not fresh-crop equivalence. Tests verify pointer reuse, sensitivity to parent
+statistics, dropped input ownership, edge/minimum regions and shared-thread use.
+
+`zenpsy` pins zenpsy-api helpers to zenpixels revision `246b6db9`. The adapter
+accepts packed RGB8 sRGB / linear RGBF32 and full-resolution linear RGB planes,
+refuses pending orientation, validates exact size-dependent map keys, and skips
+diagnostic planes by default. Its Rayon builds use a single-worker local pool
+to honor thread ceilings. Region evaluators retain no crop reference allocation.
+
+Region validation uses original image bounds, so a legacy sub-8 reference cannot
+expose its reflect-padded border through the native region API. A failing-first
+regression covers this case. Linear cache construction reserves the outer stack
+vector explicitly, avoiding iterator allocation reuse that made memory estimates
+under-count retained capacity; the estimate is checked against actual capacities.

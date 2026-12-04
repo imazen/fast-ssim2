@@ -120,7 +120,49 @@ options because construction stores a full reference pyramid. Use
 `compare_with_config` to select strips for subsequent SDR comparisons; native
 HDR rejects strip options. The reference
 owns its data and can be shared across threads; cloning it copies its buffers.
-Comparisons allocate temporary storage; there is no zero-allocation scratch API.
+The descriptor-driven comparisons allocate temporary storage. Native opaque
+linear-sRGB planes can reuse candidate scratch:
+
+```rust
+use fast_ssim2::{LinearRgbPlanes, Ssimulacra2Reference, Ssimulacra2Scratch};
+
+let planes = [vec![0.2f32; 64 * 64], vec![0.4; 64 * 64], vec![0.6; 64 * 64]];
+let source = LinearRgbPlanes::new(
+    planes.each_ref().map(Vec::as_slice), 64, 64, [64; 3],
+)?;
+let reference = Ssimulacra2Reference::new_linear_planes(source)?;
+let mut scratch = Ssimulacra2Scratch::default();
+let score = reference.compare_linear_planes(source, &mut scratch)?;
+assert_eq!(score, 100.0);
+scratch.release();
+# Ok::<(), fast_ssim2::Ssimulacra2Error>(())
+```
+
+Strides are **f32 samples per row**, independently specified for R/G/B.
+Only active samples must be finite; padding may contain NaNs. This path requires
+at least 8×8 pixels and performs no interleaved RGB/RGBA packing or color
+conversion. Values are SDR linear sRGB, with 1.0 representing SDR white.
+
+`compare_region_linear_planes((x, y, width, height), candidate, scratch)`
+borrows the parent's cached XYB, mean and variance at `(x >> s, y >> s)` for
+each active scale. It allocates no crop reference and recomputes no reference
+statistics. Regions must be at least 8×8; origins and extents must align to
+`2^(active_scales - 1)`, except extents reaching the parent's right/bottom edge.
+Candidate blurs have region-local boundaries while reference statistics retain
+parent context. Scores therefore differ from freshly prepared crop scores.
+Use one scratch per worker to compare regions concurrently on a shared cache.
+
+With `zenpsy`, `fast_ssim2::zenpsy::Ssimulacra2` implements `Metric`,
+`PrepareReference`, `WarmReference` and parent-cache `PrepareRegion` from the
+pinned `zenpsy-api` dependency. It admits opaque RGB8 sRGB or linear RGBF32
+(packed or three full-resolution planes), requires 8×8, refuses pending
+orientation, and honors cancellation and pixel/thread ceilings. Score-only
+requests omit diagnostic planes. The primary map is `diffmap`; exact component
+keys are `scale{s}.{ssim|artifact|detail_lost}.{x|y|b}`, for attainable scales
+only (the existing lagging scale gate). Maps retain their native scale grid.
+The adapter schedules kernels serially, including in a one-worker local pool
+when `rayon` is enabled. Reference memory estimates include the owned pyramid;
+region evaluators borrow it and allocate only candidate scratch.
 
 ## Spatial maps
 
@@ -287,6 +329,7 @@ on those calls during migration. The feature and functions remain available.
 
 | Feature | Purpose |
 |---|---|
+| `zenpsy` | Opt-in zenpsy-api adapter with owned references and borrowed regions |
 | `imgref` | Forward `zenpixels/imgref` conversions |
 | `rayon` | Parallel kernels and opt-in parallel strips |
 | `hdr-pu` | Deprecated PU21 score variant; native HDR needs no feature |
@@ -298,7 +341,7 @@ a feature flag. The MSRV is Rust 1.89.
 Empty images are rejected. Images below 8×8 are reflect-padded, including strip
 and cached paths. Original and padded sizes must fit `MAX_IMAGE_PIXELS`
 (268,435,456 pixels). This is a pixel-count limit, not a memory budget; impose
-smaller application limits where needed. Scoring allocations are infallible.
+smaller application limits where needed. The descriptor-driven pipeline retains infallible internal allocations; native planar input and reusable scratch reservations are fallible.
 
 See [CHANGELOG.md](https://github.com/imazen/fast-ssim2/blob/main/CHANGELOG.md)
 for migration from the released trait-based API, and
