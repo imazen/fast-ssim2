@@ -868,35 +868,61 @@ mod planar_tests {
             (64, 0, 73, 64),
             (0, 64, 64, 73),
         ];
+        let check_rect = |rect: (usize, usize, usize, usize)| {
+            let p = planes(&data(rect.2, rect.3), rect.2, rect.3);
+            let mut scratch = Ssimulacra2Scratch::default();
+            let mut scores = Vec::new();
+            for backend in [SimdImpl::Scalar, SimdImpl::Simd] {
+                scores.push(
+                    r.compare_region_linear_planes_with_config(
+                        rect,
+                        view(&p, rect.2, rect.3),
+                        &mut scratch,
+                        &Ssimulacra2Config::new(backend),
+                    )
+                    .unwrap(),
+                );
+            }
+            assert!(scores[0].is_finite());
+            assert_eq!(scores[0].to_bits(), scores[1].to_bits());
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::scope(|scope| {
             let handles: Vec<_> = rects
                 .into_iter()
-                .map(|rect| {
-                    let r = &r;
-                    scope.spawn(move || {
-                        let p = planes(&data(rect.2, rect.3), rect.2, rect.3);
-                        let mut scratch = Ssimulacra2Scratch::default();
-                        let mut scores = Vec::new();
-                        for backend in [SimdImpl::Scalar, SimdImpl::Simd] {
-                            scores.push(
-                                r.compare_region_linear_planes_with_config(
-                                    rect,
-                                    view(&p, rect.2, rect.3),
-                                    &mut scratch,
-                                    &Ssimulacra2Config::new(backend),
-                                )
-                                .unwrap(),
-                            );
-                        }
-                        assert!(scores[0].is_finite());
-                        assert_eq!(scores[0].to_bits(), scores[1].to_bits());
-                    })
-                })
+                .map(|rect| scope.spawn(move || check_rect(rect)))
                 .collect();
             for handle in handles {
                 handle.join().unwrap();
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        for rect in rects {
+            check_rect(rect);
+        }
+        // Exact 8x8 bottom-right edge region on a 128x96 parent.
+        let p_br = planes(&data(128, 96), 128, 96);
+        let r_br = Ssimulacra2Reference::new_linear_planes(view(&p_br, 128, 96)).unwrap();
+        let c_br = planes(&data(8, 8), 8, 8);
+        let mut s_br = Ssimulacra2Scratch::default();
+        let br_scalar = r_br
+            .compare_region_linear_planes_with_config(
+                (120, 88, 8, 8),
+                view(&c_br, 8, 8),
+                &mut s_br,
+                &Ssimulacra2Config::new(SimdImpl::Scalar),
+            )
+            .unwrap();
+        let br_simd = r_br
+            .compare_region_linear_planes_with_config(
+                (120, 88, 8, 8),
+                view(&c_br, 8, 8),
+                &mut s_br,
+                &Ssimulacra2Config::new(SimdImpl::Simd),
+            )
+            .unwrap();
+        assert!(br_scalar.is_finite());
+        assert_eq!(br_scalar.to_bits(), br_simd.to_bits());
         for rect in [
             (1, 0, 8, 8),
             (0, 0, 7, 8),

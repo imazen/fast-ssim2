@@ -17,8 +17,9 @@ const FAMILY: &str = "ssimulacra2";
 const SCORE: ScoreSpec = ScoreSpec::new("ssimulacra2", Direction::Higher).with_perfect(100.0);
 
 /// Opaque SDR SSIMULACRA2 with deterministic serial scheduling.
-/// SIMD kernels still dispatch at runtime; no Rayon workers are spawned, so
-/// operation-local thread ceilings are honored even with the `rayon` feature.
+/// SIMD kernels still dispatch at runtime; when the `rayon` feature is enabled,
+/// operations run in a single-worker local Rayon pool so operation-local thread
+/// ceilings are honored.
 #[derive(Default, Debug)]
 pub struct Ssimulacra2;
 
