@@ -49,7 +49,7 @@ which = "8.0.6"
 sha2 = "0.11.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-zenbench = { version = "0.1.11", features = ["criterion-compat"] }
+zenbench = { version = "0.1.12", features = ["criterion-compat"] }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "8f703a6eeaad080045aa4c1b3713a25df2e15529" }
 enough = "0.4.5"
 iai-callgrind = "0.16.1"
