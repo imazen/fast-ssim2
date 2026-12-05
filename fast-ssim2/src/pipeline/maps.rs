@@ -180,13 +180,13 @@ pub fn maps_fused(
 /// (accumulators stay scalar-ordered, so chunking is bit-exact).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn maps_fused_stop(
-    m1: &[Vec<f32>; 3],
-    m2: &[Vec<f32>; 3],
-    s11: &[Vec<f32>; 3],
-    s22: &[Vec<f32>; 3],
-    s12: &[Vec<f32>; 3],
-    img1: &[Vec<f32>; 3],
-    img2: &[Vec<f32>; 3],
+    m1: &[impl core::ops::Index<usize, Output = f32>; 3],
+    m2: &[impl core::ops::Index<usize, Output = f32>; 3],
+    s11: &[impl core::ops::Index<usize, Output = f32>; 3],
+    s22: &[impl core::ops::Index<usize, Output = f32>; 3],
+    s12: &[impl core::ops::Index<usize, Output = f32>; 3],
+    img1: &[impl core::ops::Index<usize, Output = f32>; 3],
+    img2: &[impl core::ops::Index<usize, Output = f32>; 3],
     width: usize,
     height: usize,
     stop: &dyn enough::Stop,
@@ -245,13 +245,13 @@ pub(crate) fn maps_fused_stop(
 /// storage. `stop` is polled per channel and per `MAPS_STOP_STRIDE` pixels.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scale_maps_stop(
-    m1: &[Vec<f32>; 3],
-    m2: &[Vec<f32>; 3],
-    s11: &[Vec<f32>; 3],
-    s22: &[Vec<f32>; 3],
-    s12: &[Vec<f32>; 3],
-    img1: &[Vec<f32>; 3],
-    img2: &[Vec<f32>; 3],
+    m1: &[impl core::ops::Index<usize, Output = f32>; 3],
+    m2: &[impl core::ops::Index<usize, Output = f32>; 3],
+    s11: &[impl core::ops::Index<usize, Output = f32>; 3],
+    s22: &[impl core::ops::Index<usize, Output = f32>; 3],
+    s12: &[impl core::ops::Index<usize, Output = f32>; 3],
+    img1: &[impl core::ops::Index<usize, Output = f32>; 3],
+    img2: &[impl core::ops::Index<usize, Output = f32>; 3],
     width: usize,
     height: usize,
     stop: &dyn enough::Stop,

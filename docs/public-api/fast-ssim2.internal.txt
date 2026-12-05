@@ -10,20 +10,20 @@
 ## summary
 #
 #   pub modules                                 9
-#   pub types (struct/enum/trait/alias)         8
+#   pub types (struct/enum/trait/alias)        10
 #   pub consts/statics                          3
 #   free functions                             42
-#   inherent methods                           25
+#   inherent methods                           32
 #   struct fields                              14
 #   enum variants                               9
-#   trait roster entries (type × trait)        22
-#   auto-trait-complete types                   8
+#   trait roster entries (type × trait)        25
+#   auto-trait-complete types                   9
 #
 # per-module pub lines:
-#   (root)                            3
-#   pipeline                        107
+#   (root)                            8
+#   pipeline                        111
 
-## items (110 lines)
+## items (118 lines)
 
 pub const pipeline::Kernel::SIMD: Self
 pub const pipeline::Opts::SCALAR: Self
@@ -55,6 +55,10 @@ pub pipeline::gauss::RecursiveGaussian::radius: i32
 pub pipeline::score::ScaleAggregates::avg_edgediff: [f64; 12]
 pub pipeline::score::ScaleAggregates::avg_ssim: [f64; 6]
 pub fn Ssimulacra2Error::assert_fields_are_eq(&self)
+pub fn Ssimulacra2Reference::compare_linear_planes(&self, LinearRgbPlanes<'_>, &mut pipeline::precompute::Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut pipeline::precompute::Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes_with_config(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut pipeline::precompute::Ssimulacra2Scratch, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes_with_maps(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut pipeline::precompute::Ssimulacra2Scratch, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
 pub fn StripConfig::assert_fields_are_eq(&self)
 pub fn pipeline::EncodedSrgb::reflect_padded(&self, usize) -> Self
 pub fn pipeline::EncodedSrgb::strip_rows(&self, usize, usize) -> Self
@@ -98,6 +102,9 @@ pub fn pipeline::precompute::ReferenceCache::height(&self) -> usize
 pub fn pipeline::precompute::ReferenceCache::new(&pipeline::EncodedSrgb) -> core::result::Result<Self, Ssimulacra2Error>
 pub fn pipeline::precompute::ReferenceCache::new_linear_sets(alloc::vec::Vec<[alloc::vec::Vec<f32>; 3]>, usize, usize, bool) -> core::result::Result<Self, Ssimulacra2Error>
 pub fn pipeline::precompute::ReferenceCache::width(&self) -> usize
+pub fn pipeline::precompute::Ssimulacra2Scratch::default() -> Self
+pub fn pipeline::precompute::Ssimulacra2Scratch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn pipeline::precompute::Ssimulacra2Scratch::release(&mut self)
 pub fn pipeline::pu21::planes_to_pu_xyb(&mut [alloc::vec::Vec<f32>; 3], usize)
 pub fn pipeline::score::score(&[pipeline::score::ScaleAggregates]) -> f64
 pub fn pipeline::score::transform(f64) -> f64
@@ -130,14 +137,16 @@ pub mod pipeline::score
 pub mod pipeline::simd
 pub mod pipeline::strip
 pub mod pipeline::xyb
+pub struct Ssimulacra2Scratch [also: pipeline::precompute]
 pub struct pipeline::EncodedSrgb
 pub struct pipeline::Opts
 pub struct pipeline::gauss::RecursiveGaussian
 pub struct pipeline::precompute::ReferenceCache
 pub struct pipeline::score::ScaleAggregates
 
-## trait impls (8 types)
+## trait impls (10 types)
 
+LinearRgbPlanes<'a>: TrivialClone
 SimdImpl: TrivialClone
 Ssimulacra2Config<'a>: TrivialClone
 Ssimulacra2Error: TrivialClone
@@ -146,7 +155,8 @@ pipeline::Kernel: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 pipeline::Opts: Clone, Copy, Debug, TrivialClone
 pipeline::XybFlavor: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 pipeline::precompute::ReferenceCache: Clone, Debug
+pipeline::precompute::Ssimulacra2Scratch: Debug, Default
 
 ## auto traits
 
-8 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+9 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

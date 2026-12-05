@@ -35,6 +35,11 @@
 
 pub mod gauss;
 mod lut8;
+
+#[cfg(feature = "zenpsy")]
+pub(crate) fn linear_u8(v: u8) -> f32 {
+    lut8::LINEAR_LUT_U8[v as usize]
+}
 pub mod maps;
 pub mod precompute;
 #[cfg(feature = "hdr-pu")]
