@@ -1,5 +1,7 @@
 # Changelog
 
+[![commits since latest release](https://img.shields.io/github/commits-since/imazen/fast-ssim2/latest?style=flat-square)](https://github.com/imazen/fast-ssim2/releases)
+
 ## [Unreleased]
 
 ### QUEUED BREAKING CHANGES
