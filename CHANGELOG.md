@@ -5,6 +5,7 @@
 ### QUEUED BREAKING CHANGES
 
 ### Added
+- `fast-ssim2`: `Ssimulacra2Config::with_pulse` with exact cached-scale progress, guarded phase planning and preserved cancellation/timeout reasons; `with_stop` retains borrowed non-static compatibility. Adopt pinned `zenpsy-testkit` conformance and exhaustive checkpoint sweeps.
 - `fast-ssim2`: `LinearRgbPlanes` ingress with independent sample strides, finite active-sample validation and reusable `Ssimulacra2Scratch`; aligned region comparisons borrow the parent pyramid without copying or recomputing reference planes.
 - `fast-ssim2`: opt-in `zenpsy` adapter with owned prepared references, borrowed parent-cache regions, memory estimates and exact size-dependent maps. Score-only requests omit diagnostic planes.
 

@@ -1,5 +1,5 @@
 # fast-ssim2 public API — additions from non-default features
-# features: hdr-pu,imgref,rayon,unstable-internals
+# features: hdr-pu,imgref,rayon,unstable-internals,zenpsy
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,12 +9,59 @@
 
 ## summary
 #
+#   pub modules                                 1
+#   pub types (struct/enum/trait/alias)         3
 #   free functions                              2
+#   inherent methods                            4
+#   re-exports                                  1
+#   trait roster entries (type × trait)         7
+#   auto-trait-complete types                   3
 #
 # per-module pub lines:
-#   (root)                            2
+#   (root)                            8
+#   zenpsy                            3
 
-## items (2 lines)
+## items (11 lines)
 
+pub use Ssimulacra2Scratch
+pub mod zenpsy
+pub struct zenpsy::PreparedSsimulacra2
+pub struct zenpsy::Ssimulacra2
+pub struct zenpsy::Ssimulacra2Region<'a>
+pub fn Ssimulacra2Reference::compare_linear_planes(&self, LinearRgbPlanes<'_>, &mut crate::Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut crate::Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes_with_config(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut crate::Ssimulacra2Scratch, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes_with_maps(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut crate::Ssimulacra2Scratch, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
 pub fn compute_ssimulacra2_pu(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>) -> core::result::Result<f64, Ssimulacra2Error>
 pub fn compute_ssimulacra2_pu_with_config(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+
+## trait impls (3 types)
+
+zenpsy::PreparedSsimulacra2: zenpsy_api::metric::PrepareRegion, zenpsy_api::metric::WarmReference
+zenpsy::Ssimulacra2: Debug, Default, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
+zenpsy::Ssimulacra2Region<'_>: zenpsy_api::metric::WarmReference
+
+## auto traits
+
+3 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+
+## removed by features (18 lines)
+
+pub fn Ssimulacra2Reference::compare_linear_planes(&self, LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes_with_config(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes_with_maps(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
+pub struct Ssimulacra2Scratch
+impl Ssimulacra2Scratch
+pub fn Ssimulacra2Scratch::release(&mut self)
+impl core::default::Default for Ssimulacra2Scratch
+pub fn Ssimulacra2Scratch::default() -> Self
+impl core::fmt::Debug for Ssimulacra2Scratch
+pub fn Ssimulacra2Scratch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for Ssimulacra2Scratch
+impl core::marker::Send for Ssimulacra2Scratch
+impl core::marker::Sync for Ssimulacra2Scratch
+impl core::marker::Unpin for Ssimulacra2Scratch
+impl core::marker::UnsafeUnpin for Ssimulacra2Scratch
+impl core::panic::unwind_safe::RefUnwindSafe for Ssimulacra2Scratch
+impl core::panic::unwind_safe::UnwindSafe for Ssimulacra2Scratch

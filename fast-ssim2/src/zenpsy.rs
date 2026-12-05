@@ -16,10 +16,9 @@ use zenpsy_api::{
 const FAMILY: &str = "ssimulacra2";
 const SCORE: ScoreSpec = ScoreSpec::new("ssimulacra2", Direction::Higher).with_perfect(100.0);
 
-/// Opaque SDR SSIMULACRA2 with deterministic serial scheduling.
-/// SIMD kernels still dispatch at runtime; when the `rayon` feature is enabled,
-/// operations run in a single-worker local Rayon pool so operation-local thread
-/// ceilings are honored.
+/// Opaque SDR SSIMULACRA2 with deterministic scores and runtime SIMD dispatch.
+/// With `rayon`, kernels retain their parallelism; an explicit thread ceiling
+/// selects a local pool of that size.
 #[derive(Default, Debug)]
 pub struct Ssimulacra2;
 
@@ -165,11 +164,11 @@ fn evaluate(
     candidate: &FrameView<'_>,
     opts: EvalOpts<'_>,
 ) -> MetricResult<Assessment> {
-    let result = serial(|| {
+    let result = with_threads(opts, || {
         opts.checkpoint()?;
         check_maps(opts, rect.2, rect.3)?;
         let candidate = input(candidate, opts)?;
-        let config = Ssimulacra2Config::default().with_stop(opts.stop());
+        let config = Ssimulacra2Config::default().with_pulse(opts.pulse());
         let mut maps = Vec::new();
         let score = if opts.diagnostics() {
             let native_maps = native(reference.compare_region_linear_planes_with_maps(
@@ -254,8 +253,29 @@ impl Metric for Ssimulacra2 {
                 MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY),
             );
         }
-        self.warm_reference(reference, opts)?
-            .evaluate(candidate, opts)
+        if !opts.pulse().may_report() {
+            return self
+                .warm_reference(reference, opts)?
+                .evaluate(candidate, opts);
+        }
+        use how_far::{Complete, PhaseSpec, Stages, Total};
+        let mut stages = Stages::new(
+            opts.pulse(),
+            &[
+                PhaseSpec::new("prepare reference", 1, Total::Unknown),
+                PhaseSpec::new("score candidate", 1, Total::Unknown),
+            ],
+        );
+        let prepared = stages.run_classified(zenpsy_api::is_stopped, |pulse| {
+            self.warm_reference(reference, opts.with_pulse(pulse))
+        });
+        let result = match prepared {
+            Ok(mut prepared) => stages.run_classified(zenpsy_api::is_stopped, |pulse| {
+                prepared.evaluate(candidate, opts.with_pulse(pulse))
+            }),
+            Err(error) => Err(error),
+        };
+        stages.complete_classified(result, zenpsy_api::is_stopped)
     }
 }
 impl PrepareReference for Ssimulacra2 {
@@ -287,10 +307,10 @@ impl PrepareReference for Ssimulacra2 {
         let result = (|| {
             let input = input(reference, opts)?;
             check_maps(opts, input.planes()?.width(), input.planes()?.height())?;
-            // The native reference builder can use Rayon with that feature. A
-            // single-worker local pool enforces the adapter's serial contract.
-            let config = Ssimulacra2Config::default().with_stop(opts.stop());
-            let reference = build_reference(input.planes()?, &config)?;
+            // Explicit ceilings use a bounded local pool; otherwise preserve
+            // the native kernels' existing Rayon scheduling.
+            let config = Ssimulacra2Config::default().with_pulse(opts.pulse());
+            let reference = build_reference(input.planes()?, &config, opts)?;
             opts.checkpoint()?;
             Ok(PreparedSsimulacra2 {
                 reference,
@@ -303,24 +323,34 @@ impl PrepareReference for Ssimulacra2 {
 fn build_reference(
     input: LinearRgbPlanes<'_>,
     config: &Ssimulacra2Config<'_>,
+    opts: EvalOpts<'_>,
 ) -> MetricResult<Ssimulacra2Reference> {
-    serial(|| {
+    with_threads(opts, || {
         native(Ssimulacra2Reference::new_linear_planes_with_config(
             input, config,
         ))
     })
 }
-fn serial<T: Send>(work: impl FnOnce() -> MetricResult<T> + Send) -> MetricResult<T> {
+fn with_threads<T: Send>(
+    opts: EvalOpts<'_>,
+    work: impl FnOnce() -> MetricResult<T> + Send,
+) -> MetricResult<T> {
     #[cfg(feature = "rayon")]
     {
+        let Some(threads) = opts.max_threads() else {
+            return work();
+        };
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
+            .num_threads(threads.get())
             .build()
             .metric_err(FAMILY, ErrorKind::Backend)?;
         pool.install(work)
     }
     #[cfg(not(feature = "rayon"))]
-    work()
+    {
+        let _ = opts;
+        work()
+    }
 }
 
 impl WarmReference for PreparedSsimulacra2 {
@@ -437,5 +467,25 @@ mod memory_tests {
                 .unwrap();
             assert!(std::ptr::eq(region.reference, &prepared.reference));
         }
+    }
+}
+
+#[cfg(all(test, feature = "rayon"))]
+mod worker_tests {
+    use super::*;
+    #[test]
+    fn explicit_one_worker_ceiling_and_default_parallelism_are_preserved() {
+        let outer = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        outer.install(|| {
+            let default =
+                with_threads(EvalOpts::new(), || Ok(rayon::current_num_threads())).unwrap();
+            assert_eq!(default, 2);
+            let opts = EvalOpts::new().with_max_threads(std::num::NonZeroUsize::new(1).unwrap());
+            let limited = with_threads(opts, || Ok(rayon::current_num_threads())).unwrap();
+            assert_eq!(limited, 1);
+        });
     }
 }

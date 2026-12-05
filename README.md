@@ -47,7 +47,7 @@ Raw interleaved bytes need no intermediate pixel vector.
 
 ## Configure a comparison
 
-`Ssimulacra2Config` combines backend selection, strip options, and cancellation.
+`Ssimulacra2Config` combines backend selection, strip options, cancellation, and optional progress.
 The default uses SIMD dispatch and full-image reference-order evaluation.
 `SimdImpl::Scalar` and `SimdImpl::Simd` select kernels with identical scores;
 `Ssimulacra2Config::simd()` is shorthand for `default()`. SIMD currently
@@ -56,6 +56,15 @@ dispatches to AVX2/FMA, NEON, WASM SIMD128 or a scalar fallback.
 Reference compatibility depends on input conversion and the oracle build.
 The [Cloudinary/libjxl spot test](https://github.com/imazen/fast-ssim2/blob/main/docs/reference-spot-2026-10-26.md) records
 their measured HDR differences and the default path's coverage.
+
+`with_pulse(&dyn how_far::Pulse)` reports exact completed-scale totals during
+reference preparation and cached full/map/region comparisons. Legacy whole-image one-shot
+and cached strip paths report one completed comparison. Phase owners plan before work;
+only their leaf handles report counts, and paced counters flush before success.
+Observers with `may_report() == false` bypass all native phase planning, including
+cancellable borrowed `StopOnly` observers. `with_stop` remains allocation-free
+and accepts non-static borrowed stop policies. The last `with_stop`/`with_pulse`
+call selects the observer; both cancellation and timeout reasons are preserved.
 
 Builders retain the other options. Configuration and error types are
 non-exhaustive so callers can adopt future additions without exhaustive matches
@@ -160,8 +169,8 @@ orientation, and honors cancellation and pixel/thread ceilings. Score-only
 requests omit diagnostic planes. The primary map is `diffmap`; exact component
 keys are `scale{s}.{ssim|artifact|detail_lost}.{x|y|b}`, for attainable scales
 only (the existing lagging scale gate). Maps retain their native scale grid.
-The adapter schedules kernels serially, including in a one-worker local pool
-when `rayon` is enabled. Reference memory estimates include the owned pyramid;
+With `rayon`, the adapter retains native kernel parallelism. An explicit worker
+ceiling selects a local pool of that size, including a one-worker ceiling. Reference memory estimates include the owned pyramid;
 region evaluators borrow it and allocate only candidate scratch.
 
 ## Spatial maps

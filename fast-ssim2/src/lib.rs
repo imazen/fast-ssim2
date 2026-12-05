@@ -9,6 +9,7 @@ pub mod pipeline;
 #[allow(dead_code)]
 mod pipeline;
 mod precompute;
+mod progress;
 mod source;
 
 mod spatial;
@@ -67,6 +68,8 @@ pub struct Ssimulacra2Config<'a> {
     /// Cooperative cancellation token — checked once per scale or per
     /// strip, never per-pixel.
     pub stop: Option<&'a dyn enough::Stop>,
+    /// Optional progress observer. Prefer [`Self::with_pulse`] to also wire cancellation.
+    pulse: Option<&'a dyn how_far::Pulse>,
 }
 
 impl core::fmt::Debug for Ssimulacra2Config<'_> {
@@ -75,16 +78,25 @@ impl core::fmt::Debug for Ssimulacra2Config<'_> {
             .field("impl_type", &self.impl_type)
             .field("strip", &self.strip)
             .field("stop", &self.stop.map(|_| "<cancellation token>"))
+            .field("pulse", &self.pulse.map(|_| "<progress observer>"))
             .finish()
     }
 }
 
 impl<'a> Ssimulacra2Config<'a> {
     pub(crate) fn check_stop(&self) -> Result<(), Ssimulacra2Error> {
-        if let Some(stop) = self.stop {
-            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+        self.observed(|pulse| pulse.check().map_err(Ssimulacra2Error::Cancelled))
+    }
+
+    /// Borrow cancellation without allocation when only the legacy Stop was set.
+    pub(crate) fn observed<T>(&self, work: impl FnOnce(&dyn how_far::Pulse) -> T) -> T {
+        if let Some(pulse) = self.pulse {
+            work(pulse)
+        } else {
+            work(&how_far::StopOnly::borrowed(
+                self.stop.unwrap_or(&enough::Unstoppable),
+            ))
         }
-        Ok(())
     }
 
     /// Select the kernel backend while retaining other options.
@@ -108,6 +120,7 @@ impl<'a> Ssimulacra2Config<'a> {
             impl_type,
             strip: None,
             stop: None,
+            pulse: None,
         }
     }
 
@@ -140,6 +153,16 @@ impl<'a> Ssimulacra2Config<'a> {
     #[must_use]
     pub fn with_stop(mut self, stop: &'a dyn enough::Stop) -> Self {
         self.stop = Some(stop);
+        self.pulse = None;
+        self
+    }
+    /// Attach operation-local progress and cancellation. Reporting uses exact
+    /// scale totals for cached operations; non-reporting observers never plan phases.
+    /// Replaces a prior [`Self::with_stop`] selection.
+    #[must_use]
+    pub fn with_pulse(mut self, pulse: &'a dyn how_far::Pulse) -> Self {
+        self.stop = Some(pulse);
+        self.pulse = Some(pulse);
         self
     }
 }
@@ -268,8 +291,11 @@ pub fn compute_ssimulacra2_with_config(
         return crate::strip::compute_strip_inner(source, distorted, config);
     }
     let kernel = pipeline::Kernel::from_impl(config.impl_type);
-    let stop: &dyn enough::Stop = config.stop.unwrap_or(&enough::Unstoppable);
-    compute_pair(source, distorted, kernel, stop)
+    config.observed(|pulse| {
+        crate::progress::unit(pulse, "compare image pair", |leaf| {
+            compute_pair(source, distorted, kernel, leaf)
+        })
+    })
 }
 
 /// The SSIMULACRA2 score plus the per-pixel terms it pools — see
@@ -309,15 +335,18 @@ pub fn compute_ssimulacra2_maps_with_config(
         ));
     }
     let kernel = pipeline::Kernel::from_impl(config.impl_type);
-    let stop: &dyn enough::Stop = config.stop.unwrap_or(&enough::Unstoppable);
-    let (score, maps) = compute_pair_impl(source, distorted, kernel, stop, true)?;
-    let (scales, alpha_background) = maps.unwrap_or_default();
-    Ok(Ssimulacra2Maps {
-        score,
-        scales,
-        alpha_background,
-        width: source.width() as usize,
-        height: source.rows() as usize,
+    config.observed(|pulse| {
+        crate::progress::unit(pulse, "compare image pair maps", |leaf| {
+            let (score, maps) = compute_pair_impl(source, distorted, kernel, leaf, true)?;
+            let (scales, alpha_background) = maps.unwrap_or_default();
+            Ok(Ssimulacra2Maps {
+                score,
+                scales,
+                alpha_background,
+                width: source.width() as usize,
+                height: source.rows() as usize,
+            })
+        })
     })
 }
 

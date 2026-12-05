@@ -1,10 +1,10 @@
-#![cfg(feature = "zenpsy")]
+#![cfg(all(feature = "zenpsy", not(target_arch = "wasm32")))]
 use fast_ssim2::zenpsy::Ssimulacra2;
 use zenpsy_api::{
     helpers::Assessment,
     zenpixels::{
-        ColorSpace, Orientation, PixelRect, PixelView, PlanarView, PlaneFormat, PlaneRole,
-        PlaneView, SampleStride, SampleType, formats,
+        ColorSpace, PixelRect, PixelView, PlanarView, PlaneFormat, PlaneRole, PlaneView,
+        SampleStride, SampleType, formats,
     },
     *,
 };
@@ -61,34 +61,20 @@ fn kind<T>(result: MetricResult<T>) -> ErrorKind {
     }
 }
 #[test]
-fn owned_prepared_planar_cold_warm_maps_regions_and_release() {
+fn exact_attainable_scale_map_keys_and_region_grids() {
     let (w, h) = (97, 73);
-    let mut data = pixels(w, h);
+    let data = pixels(w, h);
     let candidate = pixels(w, h);
-    let mut metric = Ssimulacra2;
+    let metric = Ssimulacra2;
     assert_eq!(metric.primary_map_key(), Some("diffmap"));
-    let cold = score(
-        &mut metric,
-        &planar(&data, w, h),
-        &planar(&candidate, w, h),
-        EvalOpts::new(),
-    )
-    .unwrap();
-    assert!(cold.maps().next().is_none());
     let mut warm = prepare_reference(&metric, &planar(&data, w, h), EvalOpts::new()).unwrap();
-    assert!(warm.is_deterministic());
-    for p in &mut data {
-        p.fill(f32::INFINITY);
-    }
-    drop(data);
-    let base = warm
+    let baseline = warm
         .score(&planar(&candidate, w, h), EvalOpts::new())
         .unwrap();
-    assert_eq!(scalar(&base), scalar(&cold));
     let maps = warm
         .score(&planar(&candidate, w, h), EvalOpts::new().with_native_map())
         .unwrap();
-    assert_eq!(scalar(&maps), scalar(&cold));
+    assert_eq!(scalar(&maps), scalar(&baseline));
     let keys: Vec<_> = maps.maps().map(|m| m.spec.key().to_string()).collect();
     // Lagging gate: 97x73 -> 49x37 -> 25x19 -> 13x10 -> 7x5.
     assert_eq!(keys.len(), 1 + 5 * 9);
@@ -96,7 +82,7 @@ fn owned_prepared_planar_cold_warm_maps_regions_and_release() {
         let selected = warm
             .score(&planar(&candidate, w, h), EvalOpts::new().with_map(key))
             .unwrap();
-        assert_eq!(scalar(&selected), scalar(&cold));
+        assert_eq!(scalar(&selected), scalar(&baseline));
         assert_eq!(selected.maps().count(), 1);
         assert_eq!(selected.maps().next().unwrap().spec.key(), key);
         let expected = maps.maps().find(|m| m.spec.key() == key).unwrap();
@@ -120,15 +106,6 @@ fn owned_prepared_planar_cold_warm_maps_regions_and_release() {
         )),
         ErrorKind::NoMap
     );
-    warm.release_scratch();
-    assert_eq!(
-        scalar(
-            &warm
-                .score(&planar(&candidate, w, h), EvalOpts::new())
-                .unwrap()
-        ),
-        scalar(&cold)
-    );
     let crop = pixels(65, 57);
     let mut region = warm
         .prepare_region(PixelRect::new(32, 16, 65, 57), EvalOpts::new())
@@ -144,60 +121,9 @@ fn owned_prepared_planar_cold_warm_maps_regions_and_release() {
     let map = mapped.maps().next().unwrap();
     assert_eq!((map.width(), map.height()), (65, 57));
     assert_eq!((map.grid.input_width(), map.grid.input_height()), (65, 57));
-    region.release_scratch();
-    assert_eq!(
-        scalar(
-            &region
-                .score(&planar(&crop, 65, 57), EvalOpts::new())
-                .unwrap()
-        ),
-        scalar(&score)
-    );
-    assert_eq!(
-        kind(warm.prepare_region(PixelRect::new(1, 0, 8, 8), EvalOpts::new())),
-        ErrorKind::InvalidInput
-    );
-    assert_eq!(
-        kind(warm.prepare_region(PixelRect::new(96, 72, 8, 8), EvalOpts::new())),
-        ErrorKind::DimensionMismatch
-    );
-    assert_eq!(
-        kind(warm.prepare_region(PixelRect::new(0, 0, 7, 8), EvalOpts::new())),
-        ErrorKind::TooSmall
-    );
 }
 #[test]
-fn orientation_refusal_all_seven_packed_and_planar() {
-    let bytes = vec![128; 16 * 16 * 3];
-    let planes = pixels(16, 16);
-    let metric = Ssimulacra2;
-    let mut warm = metric
-        .warm_reference(&packed(&bytes, 16, 16), EvalOpts::new())
-        .unwrap();
-    for orientation in Orientation::ALL.into_iter().filter(|o| !o.is_identity()) {
-        let FrameView::Packed(p) = packed(&bytes, 16, 16) else {
-            unreachable!()
-        };
-        let FrameView::Planar(q) = planar(&planes, 16, 16) else {
-            unreachable!()
-        };
-        for frame in [
-            FrameView::Packed(p.with_orientation(orientation)),
-            FrameView::Planar(q.with_orientation(orientation)),
-        ] {
-            assert_eq!(
-                kind(metric.warm_reference(&frame, EvalOpts::new())),
-                ErrorKind::UnsupportedInput
-            );
-            assert_eq!(
-                kind(warm.evaluate(&frame, EvalOpts::new())),
-                ErrorKind::UnsupportedInput
-            );
-        }
-    }
-}
-#[test]
-fn packed_rgb8_parity_resource_stop_dimensions_and_minimum_map_keys() {
+fn packed_rgb8_native_parity_and_minimum_map_keys() {
     let metric = Ssimulacra2;
     assert!(metric.reference_memory(97, 73).unwrap().persistent_bytes > 97 * 73 * 36);
     assert!(metric.reference_memory(7, 8).is_none());
@@ -224,20 +150,7 @@ fn packed_rgb8_parity_resource_stop_dimensions_and_minimum_map_keys() {
         scalar(&warm.evaluate(&packed(&b, 16, 16), EvalOpts::new()).unwrap()),
         expected.to_bits()
     );
-    assert_eq!(
-        kind(warm.evaluate(&packed(&b, 16, 16), EvalOpts::new().with_max_pixels(255))),
-        ErrorKind::Resource
-    );
-    let stop = zenpsy_api::how_far::StopOnly::new(almost_enough::Stopper::cancelled());
-    assert!(matches!(
-        kind(warm.evaluate(&packed(&b, 16, 16), EvalOpts::new().with_pulse(&stop))),
-        ErrorKind::Stopped(_)
-    ));
     let tiny = vec![128; 8 * 8 * 3];
-    assert_eq!(
-        kind(warm.evaluate(&packed(&tiny, 8, 8), EvalOpts::new())),
-        ErrorKind::DimensionMismatch
-    );
     let mut minimum = metric
         .warm_reference(&packed(&tiny, 8, 8), EvalOpts::new())
         .unwrap();
@@ -371,4 +284,208 @@ fn packed_linear_matches_native_planar_and_errors_keep_context() {
         ),
         scalar(&a)
     );
+}
+
+fn profile() -> zenpsy_testkit::MetricProfile {
+    zenpsy_testkit::MetricProfile::new()
+        .with_inputs(true, true, true)
+        .with_min_size((8, 8))
+        .with_primary_map(Some("diffmap"))
+        .with_scalar_keys(&["ssimulacra2"])
+        .with_max_threads(Some(true))
+        .with_sample_size((64, 64))
+        .with_regions(vec![
+            PixelRect::new(0, 0, 64, 64),
+            PixelRect::new(0, 0, 8, 8),
+            PixelRect::new(56, 56, 8, 8),
+        ])
+        .with_invalid_regions(vec![PixelRect::new(1, 0, 8, 8)])
+}
+
+#[test]
+fn testkit_metric_prepared_and_region_contracts() {
+    use zenpsy_testkit::{assert_conformance, check_metric, check_prepared, check_regions};
+    let mut metric = Ssimulacra2;
+    let profile = profile();
+    assert_conformance(check_metric(&mut metric, &profile));
+    assert_conformance(check_prepared(&mut metric, &profile));
+    assert_conformance(check_regions(&metric, &profile));
+}
+
+#[test]
+fn testkit_progress_and_all_observed_stop_checkpoints() {
+    use zenpsy_testkit::{assert_conformance, pulse};
+    let profile = profile()
+        .with_sample_size((8, 8))
+        .with_regions(vec![PixelRect::new(0, 0, 8, 8)]);
+    let limits = pulse::Limits::new(512, 4096).with_require_progress(true);
+    assert_conformance(pulse::check_metric_pulse(|| Ssimulacra2, &profile, limits));
+    assert_conformance(pulse::check_prepare_and_score_pulse(
+        || Ssimulacra2,
+        &profile,
+        limits,
+    ));
+    assert_conformance(pulse::check_region_pulse(|| Ssimulacra2, &profile, limits));
+}
+
+/// A cancellation-only observer must never incur phase planning, even if it
+/// can stop only at a later checkpoint or uses a borrowed non-static policy.
+struct NoPlan {
+    calls: std::sync::atomic::AtomicUsize,
+    at: usize,
+    reason: how_far::StopReason,
+}
+impl how_far::Stop for NoPlan {
+    fn check(&self) -> Result<(), how_far::StopReason> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == self.at {
+            Err(self.reason)
+        } else {
+            Ok(())
+        }
+    }
+}
+impl how_far::Report for NoPlan {
+    fn advance(&self, _: u64) {}
+    fn may_report(&self) -> bool {
+        false
+    }
+}
+impl how_far::Pulse for NoPlan {
+    fn split(
+        &self,
+        _: how_far::Execution,
+        _: &[how_far::PhaseSpec<'_>],
+    ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+        panic!("non-reporting pulse was asked to plan")
+    }
+}
+fn no_plan(at: usize, reason: how_far::StopReason) -> NoPlan {
+    NoPlan {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        at,
+        reason,
+    }
+}
+
+#[test]
+fn non_reporting_native_hooks_never_plan_and_preserve_both_stop_reasons() {
+    // Native hooks intentionally isolate this crate from zenpsy-api's checked
+    // facade, whose pinned operation wrapper currently plans unconditionally.
+    let bytes = vec![127; 16 * 16 * 3];
+    let frame = packed(&bytes, 16, 16);
+    let metric = Ssimulacra2;
+    let parent = metric.warm_reference(&frame, EvalOpts::new()).unwrap();
+    let crop = vec![121; 8 * 8 * 3];
+    let crop = packed(&crop, 8, 8);
+    for operation in 0..7 {
+        let run = |pulse: &dyn how_far::Pulse| -> MetricResult<()> {
+            let opts = EvalOpts::new().with_pulse(pulse);
+            match operation {
+                0 => {
+                    metric.warm_reference(&frame, opts)?;
+                }
+                1 => {
+                    Ssimulacra2.evaluate(&frame, &frame, opts)?;
+                }
+                2 => {
+                    metric
+                        .warm_reference(&frame, EvalOpts::new())?
+                        .evaluate(&frame, opts)?;
+                }
+                3 => {
+                    metric
+                        .warm_reference(&frame, EvalOpts::new())?
+                        .evaluate(&frame, opts.with_native_map())?;
+                }
+                4 => {
+                    parent.warm_region(PixelRect::new(8, 8, 8, 8), opts)?;
+                }
+                _ => {
+                    let opts = if operation == 6 {
+                        opts.with_native_map()
+                    } else {
+                        opts
+                    };
+                    parent
+                        .warm_region(PixelRect::new(8, 8, 8, 8), EvalOpts::new())?
+                        .evaluate(&crop, opts)?;
+                }
+            }
+            Ok(())
+        };
+        let discovery = no_plan(usize::MAX, how_far::StopReason::Cancelled);
+        run(&discovery).unwrap();
+        let checks = discovery.calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(checks > 0);
+        for reason in [
+            how_far::StopReason::Cancelled,
+            how_far::StopReason::TimedOut,
+        ] {
+            for at in 0..checks {
+                let pulse = no_plan(at, reason);
+                let error = run(&pulse).expect_err("stop was swallowed");
+                assert_eq!(zenpsy_api::stop_reason(&error), Some(reason));
+            }
+        }
+    }
+    // Also exercise all native cached frontends with the sentinel and with a
+    // borrowed StopOnly: the latter has no 'static lifetime or heap ownership.
+    let pixels =
+        fast_ssim2::PixelSlice::new(&bytes, 16, 16, 48, fast_ssim2::PixelDescriptor::RGB8_SRGB)
+            .unwrap();
+    let pulse = no_plan(usize::MAX, how_far::StopReason::Cancelled);
+    let config = fast_ssim2::Ssimulacra2Config::default().with_pulse(&pulse);
+    let cache = fast_ssim2::Ssimulacra2Reference::new_with_config(&pixels, &config).unwrap();
+    cache.compare_with_config(&pixels, &config).unwrap();
+    cache
+        .compare_with_maps_with_config(&pixels, &config)
+        .unwrap();
+    fast_ssim2::compute_ssimulacra2_with_config(&pixels, &pixels, &config).unwrap();
+    fast_ssim2::compute_ssimulacra2_maps_with_config(&pixels, &pixels, &config).unwrap();
+    for reason in [
+        how_far::StopReason::Cancelled,
+        how_far::StopReason::TimedOut,
+    ] {
+        let stop = no_plan(0, reason);
+        let config = fast_ssim2::Ssimulacra2Config::default().with_stop(&stop);
+        assert!(
+            matches!(cache.compare_with_config(&pixels,&config),Err(fast_ssim2::Ssimulacra2Error::Cancelled(r)) if r==reason)
+        );
+    }
+}
+
+#[test]
+fn parent_region_progress_checkpoint_discovery() {
+    use zenpsy_testkit::{
+        assert_conformance,
+        pulse::{self, Case, Limits},
+    };
+    let bytes = vec![123; 16 * 16 * 3];
+    let frame = packed(&bytes, 16, 16);
+    let parent = Ssimulacra2.warm_reference(&frame, EvalOpts::new()).unwrap();
+    let crop_bytes = vec![119; 8 * 8 * 3];
+    let crop = packed(&crop_bytes, 8, 8);
+    for maps in [false, true] {
+        assert_conformance(pulse::check_checkpoints(
+            Limits::new(512, 4096).with_require_progress(true),
+            |pulse| {
+                let mut region = parent.warm_region(PixelRect::new(8, 8, 8, 8), EvalOpts::new())?;
+                let opts = EvalOpts::new().with_pulse(pulse);
+                let opts = if maps { opts.with_native_map() } else { opts };
+                region.evaluate(&crop, opts).map(|_| ())
+            },
+            zenpsy_api::stop_reason,
+            |case, trace| {
+                if case == Case::Uninterrupted {
+                    let checks: u64 = trace.spans.iter().map(|s| s.stats.checks).sum();
+                    eprintln!("native parent-region maps={maps}: {checks} discovered checks");
+                    let tree = trace.progress.as_ref().unwrap();
+                    assert_eq!(tree.children[0].completed, 2);
+                    assert!(tree.children[0].children.is_empty());
+                }
+                Ok(())
+            },
+        ));
+    }
 }

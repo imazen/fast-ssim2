@@ -70,11 +70,13 @@ fn ref_scales(
     mut w: usize,
     mut h: usize,
     kernel: Kernel,
-    stop: &dyn enough::Stop,
+    pulse: &dyn how_far::Pulse,
     intensity: f32,
 ) -> Result<Vec<RefScale>, Ssimulacra2Error> {
+    let stop: &dyn enough::Stop = pulse;
     let rg = create_recursive_gaussian(1.5);
     let mut out = Vec::with_capacity(NUM_SCALES);
+    let mut pace = how_far::Paced::new(pulse, 1);
     let (mut gw, mut gh) = (w, h);
     for _scale in 0..NUM_SCALES {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
@@ -224,7 +226,9 @@ fn ref_scales(
         gh = h;
         w = nw;
         h = nh;
+        pace.step(1).map_err(Ssimulacra2Error::Cancelled)?;
     }
+    pace.finish().map_err(Ssimulacra2Error::Cancelled)?;
     Ok(out)
 }
 
@@ -234,13 +238,13 @@ impl ReferenceCache {
     /// # Errors
     /// - [`Ssimulacra2Error::InvalidImageSize`] if `width`/`height` < 8.
     pub fn new(source: &EncodedSrgb) -> Result<Self, Ssimulacra2Error> {
-        Self::new_with_options(source, Kernel::Simd, &enough::Unstoppable)
+        Self::new_with_options(source, Kernel::Simd, &how_far::NoPulse)
     }
 
     pub(crate) fn new_with_options(
         source: &EncodedSrgb,
         kernel: Kernel,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
     ) -> Result<Self, Ssimulacra2Error> {
         let (w, h) = (source.width, source.height);
         if w < 8 || h < 8 {
@@ -248,8 +252,8 @@ impl ReferenceCache {
         }
         let stacks = if source.alpha.is_some() {
             vec![
-                ref_scales(linearize(source, 0.1), w, h, kernel, stop, 255.0)?,
-                ref_scales(linearize(source, 0.9), w, h, kernel, stop, 255.0)?,
+                ref_scales(linearize(source, 0.1), w, h, kernel, pulse, 255.0)?,
+                ref_scales(linearize(source, 0.9), w, h, kernel, pulse, 255.0)?,
             ]
         } else {
             vec![ref_scales(
@@ -257,7 +261,7 @@ impl ReferenceCache {
                 w,
                 h,
                 kernel,
-                stop,
+                pulse,
                 255.0,
             )?]
         };
@@ -288,7 +292,7 @@ impl ReferenceCache {
             height,
             has_alpha,
             Kernel::Simd,
-            &enough::Unstoppable,
+            &how_far::NoPulse,
             255.0,
         )
     }
@@ -299,7 +303,7 @@ impl ReferenceCache {
         height: usize,
         has_alpha: bool,
         kernel: Kernel,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         intensity: f32,
     ) -> Result<Self, Ssimulacra2Error> {
         if width < 8 || height < 8 {
@@ -313,7 +317,7 @@ impl ReferenceCache {
             .try_reserve_exact(lin_sets.len())
             .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
         for lin in lin_sets {
-            stacks.push(ref_scales(lin, width, height, kernel, stop, intensity)?);
+            stacks.push(ref_scales(lin, width, height, kernel, pulse, intensity)?);
         }
         Ok(Self {
             stacks,
@@ -332,10 +336,11 @@ impl ReferenceCache {
         lin2: [Vec<f32>; 3],
         w: usize,
         h: usize,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         kernel: Kernel,
         intensity: f32,
     ) -> Result<f64, Ssimulacra2Error> {
+        let stop: &dyn enough::Stop = pulse;
         if w != self.width || h != self.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
@@ -347,7 +352,7 @@ impl ReferenceCache {
             lin2,
             w,
             h,
-            stop,
+            pulse,
             kernel,
             None,
             intensity,
@@ -363,10 +368,11 @@ impl ReferenceCache {
         lin2: [Vec<f32>; 3],
         w: usize,
         h: usize,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         kernel: Kernel,
         intensity: f32,
     ) -> Result<(f64, Vec<crate::Ssimulacra2ScaleMaps>), Ssimulacra2Error> {
+        let stop: &dyn enough::Stop = pulse;
         if w != self.width || h != self.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
@@ -379,7 +385,7 @@ impl ReferenceCache {
             lin2,
             w,
             h,
-            stop,
+            pulse,
             kernel,
             Some(&mut maps),
             intensity,
@@ -431,14 +437,15 @@ impl ReferenceCache {
         distorted: &EncodedSrgb,
         stop: &dyn enough::Stop,
     ) -> Result<f64, Ssimulacra2Error> {
-        self.compare_stop_kernel(distorted, stop, Kernel::Simd)
+        self.compare_stop_kernel(distorted, &how_far::StopOnly::borrowed(stop), Kernel::Simd)
     }
     pub(crate) fn compare_stop_kernel(
         &self,
         distorted: &EncodedSrgb,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         kernel: Kernel,
     ) -> Result<f64, Ssimulacra2Error> {
+        let stop: &dyn enough::Stop = pulse;
         if distorted.width != self.width || distorted.height != self.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
@@ -464,7 +471,7 @@ impl ReferenceCache {
                     lin2,
                     self.width,
                     self.height,
-                    stop,
+                    pulse,
                     kernel,
                     None,
                     255.0,
@@ -481,9 +488,10 @@ impl ReferenceCache {
     pub(crate) fn compare_maps_kernel(
         &self,
         distorted: &EncodedSrgb,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         kernel: Kernel,
     ) -> Result<(f64, Vec<crate::Ssimulacra2ScaleMaps>, Option<f32>), Ssimulacra2Error> {
+        let stop: &dyn enough::Stop = pulse;
         if distorted.width != self.width || distorted.height != self.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
@@ -500,7 +508,7 @@ impl ReferenceCache {
                 linearize(distorted, bg),
                 self.width,
                 self.height,
-                stop,
+                pulse,
                 kernel,
                 Some(&mut maps),
                 255.0,
@@ -529,12 +537,14 @@ fn dist_scales(
     mut lin2: [Vec<f32>; 3],
     mut w: usize,
     mut h: usize,
-    stop: &dyn enough::Stop,
+    pulse: &dyn how_far::Pulse,
     kernel: Kernel,
     mut maps: Option<&mut Vec<crate::Ssimulacra2ScaleMaps>>,
     intensity: f32,
 ) -> Result<Vec<ScaleAggregates>, Ssimulacra2Error> {
+    let stop: &dyn enough::Stop = pulse;
     let mut scales = Vec::with_capacity(refstack.len());
+    let mut pace = how_far::Paced::new(pulse, 1);
     for rs in refstack {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
         let (lin2_next, _nw, _nh) = downsample_planes(&lin2, w, h);
@@ -754,7 +764,9 @@ fn dist_scales(
         lin2 = lin2_next;
         w = rs.width.div_ceil(2);
         h = rs.height.div_ceil(2);
+        pace.step(1).map_err(Ssimulacra2Error::Cancelled)?;
     }
+    pace.finish().map_err(Ssimulacra2Error::Cancelled)?;
     Ok(scales)
 }
 
@@ -1039,10 +1051,12 @@ impl ReferenceCache {
         input: crate::LinearRgbPlanes<'_>,
         scratch: &mut Ssimulacra2Scratch,
         kernel: Kernel,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         with_maps: bool,
     ) -> Result<crate::Ssimulacra2Maps, Ssimulacra2Error> {
+        let stop: &dyn enough::Stop = pulse;
         let count = self.validate_region(rect)?;
+        let mut pace = how_far::Paced::new(pulse, 1);
         let (x, y, mut w, mut h) = rect;
         if (input.width(), input.height()) != (w, h) {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
@@ -1174,7 +1188,9 @@ impl ReferenceCache {
             }
             core::mem::swap(&mut scratch.lin, &mut scratch.next);
             (w, h) = (nw, nh);
+            pace.step(1).map_err(Ssimulacra2Error::Cancelled)?;
         }
+        pace.finish().map_err(Ssimulacra2Error::Cancelled)?;
         Ok(crate::Ssimulacra2Maps {
             score: final_score(&aggregates[..count]),
             scales: maps,
@@ -1243,7 +1259,7 @@ mod region_cache_tests {
                 planes,
                 &mut scratch,
                 Kernel::Simd,
-                &enough::Unstoppable,
+                &how_far::NoPulse,
                 false,
             )
             .unwrap();
@@ -1259,7 +1275,7 @@ mod region_cache_tests {
                 planes,
                 &mut scratch,
                 Kernel::Simd,
-                &enough::Unstoppable,
+                &how_far::NoPulse,
                 false,
             )
             .unwrap();
@@ -1283,7 +1299,7 @@ mod region_cache_tests {
                 planes,
                 &mut scratch,
                 Kernel::Simd,
-                &enough::Unstoppable,
+                &how_far::NoPulse,
                 false,
             )
             .unwrap();

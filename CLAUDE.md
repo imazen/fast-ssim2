@@ -139,14 +139,31 @@ region's active dyadic scales; candidate blur boundaries remain local. This is
 not fresh-crop equivalence. Tests verify pointer reuse, sensitivity to parent
 statistics, dropped input ownership, edge/minimum regions and shared-thread use.
 
-`zenpsy` pins zenpsy-api helpers to zenpixels revision `246b6db9`. The adapter
+`zenpsy` pins zenpsy-api helpers and native-only zenpsy-testkit to zenpixels revision `80057494`. The adapter
 accepts packed RGB8 sRGB / linear RGBF32 and full-resolution linear RGB planes,
 refuses pending orientation, validates exact size-dependent map keys, and skips
-diagnostic planes by default. Its Rayon builds use a single-worker local pool
-to honor thread ceilings. Region evaluators retain no crop reference allocation.
+diagnostic planes by default. Its Rayon builds retain native parallelism; explicit
+thread ceilings select bounded local pools. Region evaluators retain no crop reference allocation.
 
 Region validation uses original image bounds, so a legacy sub-8 reference cannot
 expose its reflect-padded border through the native region API. A failing-first
 regression covers this case. Linear cache construction reserves the outer stack
 vector explicitly, avoiding iterator allocation reuse that made memory estimates
 under-count retained capacity; the estimate is checked against actual capacities.
+
+## how-far observation (2026-12-05)
+
+`with_pulse` selects progress/cancellation; `with_stop` clears a prior pulse and
+borrows its non-static policy through `StopOnly::borrowed`. Native operation
+owners guard `Stages::new` with `may_report`; scale walkers only step leaf
+`Paced` counters and always call `finish`. Cached totals include every active
+scale/background, including the lagging gate. Legacy whole-image one-shot/cached strip paths count
+one completed comparison. No native Rayon loop is serialized for observation.
+
+Native-only testkit coverage checks metric/prepared/region contracts and every
+observed checkpoint with Cancelled and TimedOut, requiring actual leaf progress
+and clean diagnostic traces. A split-panicking non-reporting sentinel exercises
+native prep, full score, maps and parent-cache regions. The pinned zenpsy-api
+checked facade's `operation` itself still plans unconditionally; the sentinel
+isolates native hooks, and that dependency limitation must not be described as
+a zero-allocation guarantee for the checked facade.

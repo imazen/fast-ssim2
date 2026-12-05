@@ -31,6 +31,7 @@ rust-version = "1.89.0"
 [dependencies]
 archmage = { version = "0.9.33", features = ["macros"] }
 enough = "0.4.5"
+how-far = { version = "0.1.0", default-features = false }
 magetypes = { version = "0.9.33" }
 num-traits = "0.2.19"
 rayon = { version = "1.12.0", optional = true }
@@ -39,7 +40,7 @@ linear-srgb = { version = "0.6.12", default-features = false, features = ["trans
 bytemuck = { version = "1.25.2", default-features = false }
 zenpixels = { version = ">=0.2.16, <0.4.0", default-features = false }
 
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "246b6db9a0221f6af575bf4f01b3b3403117bad7", features = ["implementer-helpers"], optional = true }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", features = ["implementer-helpers"], optional = true }
 
 [dev-dependencies]
 imgref = "1.12.0"
@@ -53,6 +54,7 @@ which = "8.0.6"
 sha2 = "0.11.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", package = "zenpsy-testkit" }
 zenbench = { version = "0.1.12", features = ["criterion-compat"] }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "8f703a6eeaad080045aa4c1b3713a25df2e15529" }
 enough = "0.4.5"
