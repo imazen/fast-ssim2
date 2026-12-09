@@ -6,28 +6,28 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: fast-ssim2.txt 129 lines (supported surface) | fast-ssim2.features.txt 15 added (features: hdr-pu,imgref,rayon,unstable-internals,zenpsy) | fast-ssim2.internal.txt 127 lines (215 hidden + 0 excluded-feature)
+# files: fast-ssim2.txt 147 lines (supported surface) | fast-ssim2.features.txt 20 added (features: hdr-pu,imgref,rayon,unstable-internals,zenpsy) | fast-ssim2.internal.txt 137 lines (237 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 2
-#   pub types (struct/enum/trait/alias)        13
+#   pub types (struct/enum/trait/alias)        15
 #   pub consts/statics                         10
 #   pub macros                                  1
 #   free functions                              6
-#   inherent methods                           43
+#   inherent methods                           55
 #   struct fields                              25
-#   enum variants                               9
+#   enum variants                              11
 #   re-exports                                  4
-#   trait roster entries (type × trait)        66
-#   auto-trait-complete types                  12
+#   trait roster entries (type × trait)        75
+#   auto-trait-complete types                  14
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                           74
+#   (root)                           90
 #   incremental                      39
 
-## items (113 lines)
+## items (129 lines)
 
 pub mod fast_ssim2
 pub use PixelBuffer
@@ -85,14 +85,20 @@ pub SimdImpl::Scalar
 pub SimdImpl::Simd
 pub fn SimdImpl::name(&self) -> &'static str
 #[non_exhaustive] pub enum Ssimulacra2Error
+pub Ssimulacra2Error::AllocationFailed
 pub Ssimulacra2Error::Cancelled(enough::reason::StopReason)
 pub Ssimulacra2Error::GaussianBlurError
 pub Ssimulacra2Error::ImageTooLarge
 pub Ssimulacra2Error::ImageTooLarge::actual: usize
 pub Ssimulacra2Error::InvalidConfiguration(&'static str)
 pub Ssimulacra2Error::InvalidImageSize
+pub Ssimulacra2Error::InvalidPlanes(&'static str)
 pub Ssimulacra2Error::NonMatchingImageDimensions
 pub Ssimulacra2Error::UnsupportedInput(&'static str)
+pub struct LinearRgbPlanes<'a>
+pub fn LinearRgbPlanes<'a>::height(self) -> usize
+pub fn LinearRgbPlanes<'a>::new([&'a [f32]; 3], usize, usize, [usize; 3]) -> core::result::Result<Self, Ssimulacra2Error>
+pub fn LinearRgbPlanes<'a>::width(self) -> usize
 #[non_exhaustive] pub struct Ssimulacra2Config<'a>
 pub Ssimulacra2Config::impl_type: SimdImpl
 pub Ssimulacra2Config::stop: core::option::Option<&'a dyn enough::Stop>
@@ -102,6 +108,7 @@ pub fn Ssimulacra2Config<'a>::scalar() -> Self
 pub fn Ssimulacra2Config<'a>::simd() -> Self
 pub fn Ssimulacra2Config<'a>::strips(usize) -> Self
 pub fn Ssimulacra2Config<'a>::with_impl(self, SimdImpl) -> Self
+pub fn Ssimulacra2Config<'a>::with_pulse(self, &'a dyn how_far::pulse::Pulse) -> Self
 pub fn Ssimulacra2Config<'a>::with_stop(self, &'a dyn enough::Stop) -> Self
 pub fn Ssimulacra2Config<'a>::with_strip(self, StripConfig) -> Self
 #[non_exhaustive] pub struct Ssimulacra2Maps
@@ -121,12 +128,21 @@ pub fn Ssimulacra2Reference::new(&zenpixels::buffer::PixelSlice<'_>) -> core::re
 pub fn Ssimulacra2Reference::new_with_config(&zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Self, Ssimulacra2Error>
 pub fn Ssimulacra2Reference::num_scales(&self) -> usize
 pub fn Ssimulacra2Reference::width(&self) -> usize
+pub fn Ssimulacra2Reference::compare_linear_planes(&self, LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes_with_config(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_region_linear_planes_with_maps(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::memory_bytes(&self) -> usize
+pub fn Ssimulacra2Reference::new_linear_planes(LinearRgbPlanes<'_>) -> core::result::Result<Self, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::new_linear_planes_with_config(LinearRgbPlanes<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Self, Ssimulacra2Error>
 #[non_exhaustive] pub struct Ssimulacra2ScaleMaps
 pub Ssimulacra2ScaleMaps::artifact: [alloc::vec::Vec<f32>; 3]
 pub Ssimulacra2ScaleMaps::detail_lost: [alloc::vec::Vec<f32>; 3]
 pub Ssimulacra2ScaleMaps::height: usize
 pub Ssimulacra2ScaleMaps::ssim: [alloc::vec::Vec<f32>; 3]
 pub Ssimulacra2ScaleMaps::width: usize
+pub struct Ssimulacra2Scratch
+pub fn Ssimulacra2Scratch::release(&mut self)
 #[non_exhaustive] pub struct StripConfig
 pub StripConfig::halo_rows: usize
 pub StripConfig::parallel_strips: bool
@@ -143,8 +159,9 @@ pub fn compute_ssimulacra2_maps(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::
 pub fn compute_ssimulacra2_maps_with_config(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
 pub fn compute_ssimulacra2_with_config(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
 
-## trait impls (14 types)
+## trait impls (16 types)
 
+LinearRgbPlanes<'a>: Clone, Copy, Debug, Forget, Move
 SimdImpl: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
 Ssimulacra2Config<'_>: Debug
 Ssimulacra2Config<'a>: Clone, Copy, Default, Forget, Move
@@ -152,6 +169,7 @@ Ssimulacra2Error: Clone, Copy, Debug, Display, Eq, Error, Forget, Move, PartialE
 Ssimulacra2Maps: Clone, Debug, Forget, Move
 Ssimulacra2Reference: Clone, Debug, Forget, Move
 Ssimulacra2ScaleMaps: Clone, Debug, Forget, Move
+Ssimulacra2Scratch: Debug, Default, Forget, Move
 StripConfig: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
 incremental::Checkpoint: Default, Forget, Move
 incremental::EvalScratch: Default, Forget, Move
@@ -162,5 +180,5 @@ incremental::Rect: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
 
 ## auto traits
 
-12 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+14 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 Ssimulacra2Config<'a>: !RefUnwindSafe !UnwindSafe
