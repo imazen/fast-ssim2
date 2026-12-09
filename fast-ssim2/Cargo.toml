@@ -9,6 +9,10 @@ documentation = "https://docs.rs/fast-ssim2"
 readme = "README.md"
 exclude = [
     "test_data",
+    "tests/",
+    "examples/",
+    "benches/",
+    "docs/",
     "CLAUDE.md",
     "CONTEXT-HANDOFF.md",
     "FEEDBACK.md",
