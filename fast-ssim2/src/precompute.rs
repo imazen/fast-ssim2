@@ -59,89 +59,48 @@ impl Ssimulacra2Reference {
             ));
         }
         let kernel = crate::pipeline::Kernel::from_impl(config.impl_type);
-        use crate::source::PreparedInput;
-        let prepared = crate::source::funnel(source)?;
-        let (w, h) = prepared.dims();
-        let count = crate::pipeline::precompute::planar_scale_count(w.max(8), h.max(8))
-            * if crate::prepared_has_alpha(&prepared) {
-                2
-            } else {
-                1
-            };
+        let validated = crate::source::validate_input(source)?;
+        let (ow, oh) = validated.dims();
+        let (w, h) = (ow.max(8), oh.max(8));
+        if w * h > MAX_IMAGE_PIXELS {
+            return Err(Ssimulacra2Error::ImageTooLarge { actual: w * h });
+        }
+        let has_alpha = validated.has_alpha();
+        let count =
+            crate::pipeline::precompute::planar_scale_count(w, h) * if has_alpha { 2 } else { 1 };
         config.observed(|pulse| {
             crate::progress::scales(pulse, "prepare reference scales", count, |pulse| {
                 let stop: &dyn enough::Stop = pulse;
-                match prepared {
-                    PreparedInput::Encoded(e) => {
-                        let ow = e.width;
-                        let oh = e.height;
-                        let padded = e.reflect_padded(8);
-                        if padded.width * padded.height > MAX_IMAGE_PIXELS {
-                            return Err(Ssimulacra2Error::ImageTooLarge {
-                                actual: padded.width * padded.height,
-                            });
-                        }
-                        Ok(Self {
-                            cache: ReferenceCache::new_with_options(&padded, kernel, pulse)?,
-                            native_hdr: false,
-                            original_width: ow,
-                            original_height: oh,
-                        })
-                    }
-                    p @ (PreparedInput::Linear { .. } | PreparedInput::Native(_)) => {
-                        let (ow, oh) = p.dims();
-                        let (w, h) = (ow.max(8), oh.max(8));
-                        if w * h > MAX_IMAGE_PIXELS {
-                            return Err(Ssimulacra2Error::ImageTooLarge { actual: w * h });
-                        }
-                        // Reference alpha compositing — two backgrounds on the ref
-                        // side, before transfer decoding and gamut conversion.
-                        let has_alpha = crate::prepared_has_alpha(&p);
-                        let sets = if has_alpha {
-                            vec![
-                                pad_or_pass(
-                                    crate::linearize_prepared_stop(&p, 0.1, stop)
-                                        .map_err(Ssimulacra2Error::Cancelled)?,
-                                    ow,
-                                    oh,
-                                    w,
-                                    h,
-                                ),
-                                pad_or_pass(
-                                    crate::linearize_prepared_stop(&p, 0.9, stop)
-                                        .map_err(Ssimulacra2Error::Cancelled)?,
-                                    ow,
-                                    oh,
-                                    w,
-                                    h,
-                                ),
-                            ]
-                        } else {
-                            vec![pad_or_pass(
-                                crate::linearize_prepared_stop(&p, 0.5, stop)
-                                    .map_err(Ssimulacra2Error::Cancelled)?,
-                                ow,
-                                oh,
-                                w,
-                                h,
-                            )]
-                        };
-                        Ok(Self {
-                            cache: ReferenceCache::new_linear_sets_with_options(
-                                sets,
-                                w,
-                                h,
-                                has_alpha,
-                                kernel,
-                                pulse,
-                                p.intensity_target(),
-                            )?,
-                            original_width: ow,
-                            original_height: oh,
-                            native_hdr: matches!(p, PreparedInput::Native(_)),
-                        })
-                    }
-                }
+                let sets = if has_alpha {
+                    vec![
+                        validated
+                            .linearize_stop(0.1, true, stop)
+                            .map_err(Ssimulacra2Error::Cancelled)?,
+                        validated
+                            .linearize_stop(0.9, true, stop)
+                            .map_err(Ssimulacra2Error::Cancelled)?,
+                    ]
+                } else {
+                    vec![
+                        validated
+                            .linearize_stop(0.5, true, stop)
+                            .map_err(Ssimulacra2Error::Cancelled)?,
+                    ]
+                };
+                Ok(Self {
+                    cache: ReferenceCache::new_linear_sets_with_options(
+                        sets,
+                        w,
+                        h,
+                        has_alpha,
+                        kernel,
+                        pulse,
+                        validated.intensity_target(),
+                    )?,
+                    original_width: ow,
+                    original_height: oh,
+                    native_hdr: validated.is_native_hdr(),
+                })
             })
         })
     }
@@ -178,63 +137,34 @@ impl Ssimulacra2Reference {
                 })
             });
         }
-        use crate::source::PreparedInput;
-        let p = crate::source::funnel(distorted)?;
-        if p.dims() != (self.original_width, self.original_height) {
+        let validated = crate::source::validate_input(distorted)?;
+        if validated.dims() != (self.original_width, self.original_height) {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
-        let count = self.num_scales()
-            * if self.cache.has_alpha() || crate::prepared_has_alpha(&p) {
-                2
-            } else {
-                1
-            };
+        let has_alpha = self.cache.has_alpha() || validated.has_alpha();
+        let count = self.num_scales() * if has_alpha { 2 } else { 1 };
+        let kernel = crate::pipeline::Kernel::from_impl(config.impl_type);
         config.observed(|pulse| {
             crate::progress::scales(pulse, "compare reference scales", count, |pulse| {
                 let stop: &dyn enough::Stop = pulse;
-                match p {
-                    PreparedInput::Encoded(e) => {
-                        let padded = e.reflect_padded(8);
-                        self.cache.compare_stop_kernel(
-                            &padded,
-                            pulse,
-                            crate::pipeline::Kernel::from_impl(config.impl_type),
-                        )
-                    }
-                    p @ (PreparedInput::Linear { .. } | PreparedInput::Native(_)) => {
-                        let (w, h) = (self.cache.width(), self.cache.height());
-                        // Evaluate dist against each ref stack; the stack's bg
-                        // (0.1/0.9 for alpha caches, 0.5 otherwise) drives the
-                        // dist-side premultiply — same pairing as compare_stop.
-                        let bgs: &[f32] = if self.cache.has_alpha() || crate::prepared_has_alpha(&p)
-                        {
-                            &[0.1, 0.9]
-                        } else {
-                            &[0.5]
-                        };
-                        let mut best = f64::INFINITY;
-                        for (si, &bg) in bgs.iter().enumerate() {
-                            let planes = pad_or_pass(
-                                crate::linearize_prepared_stop(&p, bg, stop)
-                                    .map_err(Ssimulacra2Error::Cancelled)?,
-                                self.original_width,
-                                self.original_height,
-                                w,
-                                h,
-                            );
-                            best = best.min(self.cache.compare_linear_stack_stop(
-                                if self.cache.has_alpha() { si } else { 0 },
-                                planes,
-                                w,
-                                h,
-                                pulse,
-                                crate::pipeline::Kernel::from_impl(config.impl_type),
-                                p.intensity_target(),
-                            )?);
-                        }
-                        Ok(best)
-                    }
+                let (w, h) = (self.cache.width(), self.cache.height());
+                let bgs: &[f32] = if has_alpha { &[0.1, 0.9] } else { &[0.5] };
+                let mut best = f64::INFINITY;
+                for (si, &bg) in bgs.iter().enumerate() {
+                    let planes = validated
+                        .linearize_stop(bg, true, stop)
+                        .map_err(Ssimulacra2Error::Cancelled)?;
+                    best = best.min(self.cache.compare_linear_stack_stop(
+                        if self.cache.has_alpha() { si } else { 0 },
+                        planes,
+                        w,
+                        h,
+                        pulse,
+                        kernel,
+                        validated.intensity_target(),
+                    )?);
                 }
+                Ok(best)
             })
         })
     }
@@ -274,65 +204,47 @@ impl Ssimulacra2Reference {
                 "spatial maps need whole-image evaluation; strip evaluation is not supported",
             ));
         }
-        use crate::source::PreparedInput;
         let kernel = crate::pipeline::Kernel::from_impl(config.impl_type);
-        let p = crate::source::funnel(distorted)?;
-        if p.dims() != (self.original_width, self.original_height) {
+        let validated = crate::source::validate_input(distorted)?;
+        if validated.dims() != (self.original_width, self.original_height) {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
-        let count = self.num_scales()
-            * if self.cache.has_alpha() || crate::prepared_has_alpha(&p) {
-                2
-            } else {
-                1
-            };
+        let has_alpha = self.cache.has_alpha() || validated.has_alpha();
+        let count = self.num_scales() * if has_alpha { 2 } else { 1 };
         config.observed(|pulse| {
             crate::progress::scales(pulse, "compare map scales", count, |pulse| {
                 let stop: &dyn enough::Stop = pulse;
-                let (score, scales, alpha_background) = match p {
-                    PreparedInput::Encoded(e) => {
-                        self.cache
-                            .compare_maps_kernel(&e.reflect_padded(8), pulse, kernel)?
-                    }
-                    p @ (PreparedInput::Linear { .. } | PreparedInput::Native(_)) => {
-                        let (w, h) = (self.cache.width(), self.cache.height());
-                        let run = |si: usize, bg: f32| {
-                            let planes = pad_or_pass(
-                                crate::linearize_prepared_stop(&p, bg, stop)
-                                    .map_err(Ssimulacra2Error::Cancelled)?,
-                                self.original_width,
-                                self.original_height,
-                                w,
-                                h,
-                            );
-                            self.cache.compare_linear_stack_maps(
-                                if self.cache.has_alpha() { si } else { 0 },
-                                planes,
-                                w,
-                                h,
-                                pulse,
-                                kernel,
-                                p.intensity_target(),
-                            )
-                        };
-                        if self.cache.has_alpha() || crate::prepared_has_alpha(&p) {
-                            let (lo, lo_maps) = run(0, 0.1)?;
-                            let (hi, hi_maps) = run(1, 0.9)?;
-                            let score = lo.min(hi);
-                            let (maps, bg) = crate::pipeline::pick_alpha_maps(
-                                score,
-                                lo,
-                                Some(lo_maps),
-                                hi,
-                                Some(hi_maps),
-                            )
-                            .expect("both backgrounds produced maps");
-                            (score, maps, bg)
-                        } else {
-                            let (score, maps) = run(0, 0.5)?;
-                            (score, maps, None)
-                        }
-                    }
+                let (w, h) = (self.cache.width(), self.cache.height());
+                let run = |si: usize, bg: f32| {
+                    let planes = validated
+                        .linearize_stop(bg, true, stop)
+                        .map_err(Ssimulacra2Error::Cancelled)?;
+                    self.cache.compare_linear_stack_maps(
+                        if self.cache.has_alpha() { si } else { 0 },
+                        planes,
+                        w,
+                        h,
+                        pulse,
+                        kernel,
+                        validated.intensity_target(),
+                    )
+                };
+                let (score, scales, alpha_background) = if has_alpha {
+                    let (lo, lo_maps) = run(0, 0.1)?;
+                    let (hi, hi_maps) = run(1, 0.9)?;
+                    let score = lo.min(hi);
+                    let (maps, bg) = crate::pipeline::pick_alpha_maps(
+                        score,
+                        lo,
+                        Some(lo_maps),
+                        hi,
+                        Some(hi_maps),
+                    )
+                    .expect("both backgrounds produced maps");
+                    (score, maps, bg)
+                } else {
+                    let (score, maps) = run(0, 0.5)?;
+                    (score, maps, None)
                 };
                 Ok(crate::Ssimulacra2Maps {
                     score,
@@ -366,15 +278,6 @@ impl Ssimulacra2Reference {
     /// The underlying pipeline cache — shared with the strip module.
     pub(crate) fn cache(&self) -> &ReferenceCache {
         &self.cache
-    }
-}
-
-/// Mirror-pad linear planes to the 8px pyramid floor when needed.
-fn pad_or_pass(planes: [Vec<f32>; 3], w: usize, h: usize, pw: usize, ph: usize) -> [Vec<f32>; 3] {
-    if pw == w && ph == h {
-        planes
-    } else {
-        crate::pad_planes(planes, w, h, pw, ph)
     }
 }
 

@@ -91,14 +91,13 @@ impl StripConfig {
     }
 }
 
-/// Internal SDR strip runner. Materializes inputs before processing strips.
+/// Internal SDR strip runner. Streams rows directly from the borrowed
+/// [`PixelView`]s without materializing whole-image input buffers.
 pub(crate) fn compute_strip_inner(
     source: &PixelView<'_>,
     distorted: &PixelView<'_>,
     config: &Ssimulacra2Config<'_>,
 ) -> Result<f64, Ssimulacra2Error> {
-    use crate::source::PreparedInput;
-
     let sc = config.strip.expect("strip config required");
     sc.validate()?;
     let stop: &dyn enough::Stop = config.stop.unwrap_or(&enough::Unstoppable);
@@ -107,57 +106,37 @@ pub(crate) fn compute_strip_inner(
         flavor: XybFlavor::CubeRoot,
     };
     let strip_height = sc.strip_height;
-    let p1 = crate::source::funnel(source)?;
-    let p2 = crate::source::funnel(distorted)?;
-    if matches!(p1, PreparedInput::Native(_)) || matches!(p2, PreparedInput::Native(_)) {
+    let v1 = crate::source::validate_input(source)?;
+    let v2 = crate::source::validate_input(distorted)?;
+    if v1.is_native_hdr() || v2.is_native_hdr() {
         return Err(Ssimulacra2Error::InvalidConfiguration(
             "native HDR strip evaluation is not supported",
         ));
     }
-    if let (PreparedInput::Encoded(e1), PreparedInput::Encoded(e2)) = (&p1, &p2) {
-        // Same sub-8px crate contract as the pair path — pad encoded
-        // planes (per-pixel LUT ⇒ U8-exact, identical to padding
-        // post-linearization).
-        let p1 = e1.reflect_padded(8);
-        let p2 = e2.reflect_padded(8);
-        return crate::pipeline::strip::compute_encoded_strip_stop(
-            &p1,
-            &p2,
-            strip_height,
-            sc.halo_rows,
-            opts,
-            sc.parallel_strips,
-            stop,
-        );
-    }
-    let (w1, h1) = p1.dims();
-    let (w2, h2) = p2.dims();
+    let (w1, h1) = v1.dims();
+    let (w2, h2) = v2.dims();
     if w1 != w2 || h1 != h2 {
         return Err(Ssimulacra2Error::NonMatchingImageDimensions);
     }
-    let has_alpha = crate::prepared_has_alpha(&p1) || crate::prepared_has_alpha(&p2);
+    let (pw, ph) = (w1.max(8), h1.max(8));
+    let has_alpha = v1.has_alpha() || v2.has_alpha();
     let strip_once = |bg: f32| -> Result<f64, Ssimulacra2Error> {
-        let mut a = crate::linearize_prepared(&p1, w1, bg);
-        let mut b = crate::linearize_prepared(&p2, w2, bg);
-        let (w, h) = if w1 < 8 || h1 < 8 {
-            let (pw, ph) = (w1.max(8), h1.max(8));
-            a = crate::pad_planes(a, w1, h1, pw, ph);
-            b = crate::pad_planes(b, w2, h2, pw, ph);
-            (pw, ph)
-        } else {
-            (w1, h1)
-        };
-        crate::pipeline::strip::compute_linear_strip_stop(
-            &a,
-            &b,
-            w,
-            h,
+        let mut acc = crate::pipeline::strip::StripAcc::new(pw, ph);
+        crate::pipeline::strip::accumulate_strips(
+            pw,
+            ph,
             strip_height,
             sc.halo_rows,
+            |i, y0, y1| {
+                let v = if i == 0 { &v1 } else { &v2 };
+                v.linearize_sdr_rows(y0, y1, bg, true)
+            },
             opts,
             sc.parallel_strips,
             stop,
-        )
+            &mut acc,
+        )?;
+        Ok(acc.finalise(opts))
     };
     if has_alpha {
         Ok(strip_once(0.1)?.min(strip_once(0.9)?))
@@ -185,57 +164,36 @@ impl Ssimulacra2Reference {
         let stop: &dyn enough::Stop = config.stop.unwrap_or(&enough::Unstoppable);
         let strip_height = sc.strip_height;
         let cache = self.cache();
-        let p = crate::source::funnel(distorted)?;
-        if self.native_hdr || matches!(p, crate::source::PreparedInput::Native(_)) {
+        let v = crate::source::validate_input(distorted)?;
+        if self.native_hdr || v.is_native_hdr() {
             return Err(Ssimulacra2Error::InvalidConfiguration(
                 "native HDR strip evaluation is not supported",
             ));
         }
-        match p {
-            crate::source::PreparedInput::Encoded(e2) => {
-                let p2 = e2.reflect_padded(8);
-                if p2.width != cache.width() || p2.height != cache.height() {
-                    return Err(Ssimulacra2Error::NonMatchingImageDimensions);
-                }
-                cache.compare_strip_stop_kernel(
-                    &p2,
-                    strip_height,
-                    sc.halo_rows,
-                    sc.parallel_strips,
-                    stop,
-                    Kernel::from_impl(config.impl_type),
-                )
-            }
-            crate::source::PreparedInput::Native(_) => unreachable!("native strips rejected above"),
-            crate::source::PreparedInput::Linear { .. } => {
-                // Linear side — compare against every ref stack; the
-                // stack's bg drives the dist-side premultiply.
-                let bgs: &[f32] = if cache.has_alpha() || crate::prepared_has_alpha(&p) {
-                    &[0.1, 0.9]
-                } else {
-                    &[0.5]
-                };
-                let mut best = f64::INFINITY;
-                for (si, &bg) in bgs.iter().enumerate() {
-                    let planes = crate::linearize_prepared(&p, cache.width(), bg);
-                    let (pw, ph) = (cache.width(), cache.height());
-                    let planes = if p.dims() != (pw, ph) {
-                        crate::pad_planes(planes, p.dims().0, p.dims().1, pw, ph)
-                    } else {
-                        planes
-                    };
-                    best = best.min(cache.compare_strip_linear_stack(
-                        if cache.has_alpha() { si } else { 0 },
-                        &planes,
-                        strip_height,
-                        sc.halo_rows,
-                        sc.parallel_strips,
-                        stop,
-                        Kernel::from_impl(config.impl_type),
-                    )?);
-                }
-                Ok(best)
-            }
+        let (pw, ph) = (cache.width(), cache.height());
+        let opts = Opts {
+            kernel: Kernel::from_impl(config.impl_type),
+            flavor: XybFlavor::CubeRoot,
+        };
+        let has_alpha = cache.has_alpha() || v.has_alpha();
+        let bgs: &[f32] = if has_alpha { &[0.1, 0.9] } else { &[0.5] };
+        let mut best = f64::INFINITY;
+        for (si, &bg) in bgs.iter().enumerate() {
+            let mut acc = crate::pipeline::strip::StripAcc::new(pw, ph);
+            crate::pipeline::strip::accumulate_strips_cached(
+                pw,
+                ph,
+                strip_height,
+                sc.halo_rows,
+                cache.stack(if cache.has_alpha() { si } else { 0 }),
+                |y0, y1| v.linearize_sdr_rows(y0, y1, bg, true),
+                opts,
+                sc.parallel_strips,
+                stop,
+                &mut acc,
+            )?;
+            best = best.min(acc.finalise(opts));
         }
+        Ok(best)
     }
 }

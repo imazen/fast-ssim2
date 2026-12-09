@@ -677,7 +677,7 @@ pub(crate) fn accumulate_strips_cached(
 /// Strip-walk `w`×`h` sources at one alpha-blend background, accumulating
 /// per-scale interior sums. `strip_lin(i, y0, y1)` returns the linear
 /// planes for rows `[y0, y1)` of source `i`.
-fn accumulate_strips(
+pub(crate) fn accumulate_strips(
     w: usize,
     h: usize,
     strip_height: usize,

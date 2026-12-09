@@ -23,6 +23,7 @@ use crate::pipeline::xyb::{
 };
 use crate::weights::WEIGHT;
 use archmage::{incant, magetypes};
+use enough::Stop;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -179,6 +180,118 @@ impl<'a> LinearPlanes<'a> {
         let start = y * self.stride;
         &self.planes[c][start..start + self.width]
     }
+}
+
+/// Crate-internal planar linear-sRGB view supporting independent per-plane strides.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StridedLinearPlanes<'a> {
+    pub(crate) planes: [&'a [f32]; 3],
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) strides: [usize; 3],
+}
+
+impl<'a> StridedLinearPlanes<'a> {
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn new(
+        planes: [&'a [f32]; 3],
+        width: usize,
+        height: usize,
+        strides: [usize; 3],
+    ) -> Result<Self, Ssimulacra2Error> {
+        if width == 0 || height == 0 {
+            return Err(Ssimulacra2Error::InvalidImageSize);
+        }
+        for c in 0..3 {
+            if strides[c] < width {
+                return Err(Ssimulacra2Error::InvalidConfiguration(
+                    "planar stride must be at least width",
+                ));
+            }
+            let needed = (height - 1)
+                .checked_mul(strides[c])
+                .and_then(|v| v.checked_add(width))
+                .ok_or(Ssimulacra2Error::InvalidImageSize)?;
+            if planes[c].len() < needed {
+                return Err(Ssimulacra2Error::InvalidConfiguration(
+                    "planar buffer shorter than (height - 1) * stride + width",
+                ));
+            }
+        }
+        Ok(Self {
+            planes,
+            width,
+            height,
+            strides,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn row(&self, c: usize, y: usize) -> &'a [f32] {
+        let start = y * self.strides[c];
+        &self.planes[c][start..start + self.width]
+    }
+}
+
+impl<'a> From<LinearPlanes<'a>> for StridedLinearPlanes<'a> {
+    #[inline]
+    fn from(p: LinearPlanes<'a>) -> Self {
+        Self {
+            planes: p.planes,
+            width: p.width,
+            height: p.height,
+            strides: [p.stride; 3],
+        }
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation steady-state full-frame
+/// comparisons (both score-only and spatial error map).
+#[derive(Default, Debug)]
+pub(crate) struct CompareScratch {
+    lin_cur: [Vec<f32>; 3],
+    lin_next: [Vec<f32>; 3],
+    xyb: [Vec<f32>; 3],
+    h_mu: Vec<f32>,
+    h_s22: Vec<f32>,
+    h_s12: Vec<f32>,
+    pad: Vec<f32>,
+    row_mu2: Vec<f32>,
+    row_s22: Vec<f32>,
+    row_s12: Vec<f32>,
+    tmp_sq: Vec<f32>,
+    tmp_cr: Vec<f32>,
+    zeros: Vec<f32>,
+    // Lazily allocated only when a spatial map is requested.
+    map_ssim: Vec<f32>,
+    map_art: Vec<f32>,
+    map_det: Vec<f32>,
+    scale_acc: Vec<f32>,
+    pub(crate) full_map: Vec<f32>,
+}
+
+impl CompareScratch {
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn release(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[inline]
+fn accumulate_scale_map(scale_acc: &mut [f32], map: &[f32], w1: f64, w4: f64) {
+    for (dst, &m) in scale_acc.iter_mut().zip(map.iter()) {
+        let v = f64::from(m);
+        *dst += (w1 * v + w4 * to_4th(v)) as f32;
+    }
+}
+
+fn ensure_buf(buf: &mut Vec<f32>, len: usize) -> Result<(), Ssimulacra2Error> {
+    if buf.len() < len {
+        buf.try_reserve(len - buf.len())
+            .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
+        buf.resize(len, 0.0);
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1032,11 +1145,15 @@ fn blur9_full_plane(
 }
 
 fn downsample_plane_full(src: &[f32], w: usize, h: usize, dst: &mut [f32]) {
+    downsample_plane_strided(src, w, h, w, dst);
+}
+
+fn downsample_plane_strided(src: &[f32], w: usize, h: usize, stride: usize, dst: &mut [f32]) {
     let nw = w.div_ceil(2);
     let nh = h.div_ceil(2);
     for oy in 0..nh {
-        let y0 = (2 * oy).min(h - 1) * w;
-        let y1 = (2 * oy + 1).min(h - 1) * w;
+        let y0 = (2 * oy).min(h - 1) * stride;
+        let y1 = (2 * oy + 1).min(h - 1) * stride;
         let out_row = &mut dst[oy * nw..(oy + 1) * nw];
         let pairs = w / 2;
         for ox in 0..pairs {
@@ -1084,12 +1201,21 @@ pub struct IncrementalRef {
 impl IncrementalRef {
     /// Precompute the 6-scale reference pyramid from planar linear-sRGB `[0, 1]`.
     pub fn new(reference: LinearPlanes<'_>) -> Result<Self, Ssimulacra2Error> {
+        Self::new_strided(reference.into(), &enough::Unstoppable)
+    }
+
+    pub(crate) fn new_strided(
+        reference: StridedLinearPlanes<'_>,
+        stop: &dyn enough::Stop,
+    ) -> Result<Self, Ssimulacra2Error> {
+        let stop = stop.may_stop().then_some(stop);
         let width = reference.width;
         let height = reference.height;
-        if width * height > crate::MAX_IMAGE_PIXELS {
-            return Err(Ssimulacra2Error::ImageTooLarge {
-                actual: width * height,
-            });
+        let npix0 = width
+            .checked_mul(height)
+            .ok_or(Ssimulacra2Error::ImageTooLarge { actual: usize::MAX })?;
+        if npix0 > crate::MAX_IMAGE_PIXELS {
+            return Err(Ssimulacra2Error::ImageTooLarge { actual: npix0 });
         }
 
         let mut dims = Vec::with_capacity(MAX_SCALES);
@@ -1107,25 +1233,29 @@ impl IncrementalRef {
         }
         let n_scales = dims.len();
 
-        let mut lin: [Vec<f32>; 3] = core::array::from_fn(|c| {
-            let mut v = Vec::with_capacity(width * height);
-            for y in 0..height {
-                v.extend_from_slice(reference.row(c, y));
-            }
-            v
-        });
-
+        let mut lin: Option<[Vec<f32>; 3]> = None;
         let mut scales = Vec::with_capacity(n_scales);
-        let mut h_buf = vec![0.0f32; width * height];
-        let mut sq_buf = vec![0.0f32; width * height];
+        let mut h_buf = vec![0.0f32; npix0];
+        let mut sq_buf = vec![0.0f32; npix0];
         let mut pad = Vec::with_capacity(width + 2 * RADIUS);
 
         for (s, &(sw, sh)) in dims.iter().enumerate() {
+            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
             let next_lin = if s + 1 < n_scales {
                 let (nw, nh) = dims[s + 1];
                 Some(core::array::from_fn(|c| {
                     let mut dst = vec![0.0f32; nw * nh];
-                    downsample_plane_full(&lin[c], sw, sh, &mut dst);
+                    if s == 0 {
+                        downsample_plane_strided(
+                            reference.planes[c],
+                            sw,
+                            sh,
+                            reference.strides[c],
+                            &mut dst,
+                        );
+                    } else {
+                        downsample_plane_full(&lin.as_ref().unwrap()[c], sw, sh, &mut dst);
+                    }
                     dst
                 }))
             } else {
@@ -1136,29 +1266,47 @@ impl IncrementalRef {
             let mut xyb: [Vec<f32>; 3] =
                 [vec![0.0f32; npix], vec![0.0f32; npix], vec![0.0f32; npix]];
             for y in 0..sh {
+                if y & 63 == 0 {
+                    stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                }
                 let off = y * sw;
                 let (x0, rest) = xyb.split_at_mut(1);
                 let (y0, b0) = rest.split_at_mut(1);
-                linear_to_xyb_row(
-                    &lin[0][off..off + sw],
-                    &lin[1][off..off + sw],
-                    &lin[2][off..off + sw],
-                    &mut x0[0][off..off + sw],
-                    &mut y0[0][off..off + sw],
-                    &mut b0[0][off..off + sw],
-                );
+                if s == 0 {
+                    linear_to_xyb_row(
+                        reference.row(0, y),
+                        reference.row(1, y),
+                        reference.row(2, y),
+                        &mut x0[0][off..off + sw],
+                        &mut y0[0][off..off + sw],
+                        &mut b0[0][off..off + sw],
+                    );
+                } else {
+                    let cur = lin.as_ref().unwrap();
+                    linear_to_xyb_row(
+                        &cur[0][off..off + sw],
+                        &cur[1][off..off + sw],
+                        &cur[2][off..off + sw],
+                        &mut x0[0][off..off + sw],
+                        &mut y0[0][off..off + sw],
+                        &mut b0[0][off..off + sw],
+                    );
+                }
             }
 
-            let channels: [RefChannel; 3] = core::array::from_fn(|c| {
+            let mut channels: [Option<RefChannel>; 3] = [None, None, None];
+            for c in 0..3 {
+                stop.check().map_err(Ssimulacra2Error::Cancelled)?;
                 let active = active_maps(c, s, n_scales);
                 let mp = moment_planes(active);
                 if mp == 0 {
-                    return RefChannel {
+                    channels[c] = Some(RefChannel {
                         active,
                         xyb1: Vec::new(),
                         mu1: Vec::new(),
                         s11: Vec::new(),
-                    };
+                    });
+                    continue;
                 }
                 let xyb1 = core::mem::take(&mut xyb[c]);
                 let mut mu1 = vec![0.0f32; npix];
@@ -1183,22 +1331,22 @@ impl IncrementalRef {
                 } else {
                     Vec::new()
                 };
-                RefChannel {
+                channels[c] = Some(RefChannel {
                     active,
                     xyb1,
                     mu1,
                     s11,
-                }
-            });
+                });
+            }
+            let [c0, c1, c2] = channels;
+            let channels = [c0.unwrap(), c1.unwrap(), c2.unwrap()];
 
             scales.push(RefScale {
                 w: sw,
                 h: sh,
                 channels,
             });
-            if let Some(next) = next_lin {
-                lin = next;
-            }
+            lin = next_lin;
         }
 
         Ok(Self {
@@ -1247,164 +1395,8 @@ impl IncrementalRef {
         &self,
         candidate: LinearPlanes<'_>,
     ) -> Result<f64, Ssimulacra2Error> {
-        if candidate.width != self.inner.width || candidate.height != self.inner.height {
-            return Err(Ssimulacra2Error::NonMatchingImageDimensions);
-        }
-        let n_scales = self.inner.scales.len();
-        let mut lin: [Vec<f32>; 3] = core::array::from_fn(|c| {
-            let mut v = Vec::with_capacity(candidate.width * candidate.height);
-            for y in 0..candidate.height {
-                v.extend_from_slice(candidate.row(c, y));
-            }
-            v
-        });
-        let w0 = self.inner.width;
-        let h0 = self.inner.height;
-        let mut h_mu = vec![0.0f32; w0 * h0];
-        let mut h_s22 = vec![0.0f32; w0 * h0];
-        let mut h_s12 = vec![0.0f32; w0 * h0];
-        let mut pad = Vec::with_capacity(w0 + 2 * RADIUS);
-        let mut row_mu2 = vec![0.0f32; w0];
-        let mut row_s22 = vec![0.0f32; w0];
-        let mut row_s12 = vec![0.0f32; w0];
-        let mut tmp_sq = vec![0.0f32; w0];
-        let mut tmp_cr = vec![0.0f32; w0];
-        let zeros = vec![0.0f32; w0];
-
-        let mut weighted_sum = 0.0f64;
-
-        for (s, rs) in self.inner.scales.iter().enumerate() {
-            let (sw, sh) = (rs.w, rs.h);
-            let next_lin = if s + 1 < n_scales {
-                let ns = &self.inner.scales[s + 1];
-                Some(core::array::from_fn(|c| {
-                    let mut dst = vec![0.0f32; ns.w * ns.h];
-                    downsample_plane_full(&lin[c], sw, sh, &mut dst);
-                    dst
-                }))
-            } else {
-                None
-            };
-
-            let npix = sw * sh;
-            let mut xyb: [Vec<f32>; 3] =
-                [vec![0.0f32; npix], vec![0.0f32; npix], vec![0.0f32; npix]];
-            for y in 0..sh {
-                let off = y * sw;
-                let (x0, rest) = xyb.split_at_mut(1);
-                let (y0, b0) = rest.split_at_mut(1);
-                linear_to_xyb_row(
-                    &lin[0][off..off + sw],
-                    &lin[1][off..off + sw],
-                    &lin[2][off..off + sw],
-                    &mut x0[0][off..off + sw],
-                    &mut y0[0][off..off + sw],
-                    &mut b0[0][off..off + sw],
-                );
-            }
-
-            let inv_n = 1.0 / npix as f64;
-            pad.resize(sw + 2 * RADIUS, 0.0);
-            pad[..RADIUS].fill(0.0);
-            pad[RADIUS + sw..].fill(0.0);
-
-            for c in 0..3 {
-                let rc = &rs.channels[c];
-                let mp = moment_planes(rc.active);
-                if mp == 0 {
-                    continue;
-                }
-                let xyb2 = &xyb[c];
-                for y in 0..sh {
-                    let off = y * sw;
-                    pad[RADIUS..RADIUS + sw].copy_from_slice(&xyb2[off..off + sw]);
-                    blur9_h_padded(&pad, &mut h_mu[off..off + sw]);
-                    if mp == 3 {
-                        mul_moments(
-                            &xyb2[off..off + sw],
-                            &rc.xyb1[off..off + sw],
-                            &mut tmp_sq[..sw],
-                            &mut tmp_cr[..sw],
-                        );
-                        pad[RADIUS..RADIUS + sw].copy_from_slice(&tmp_sq[..sw]);
-                        blur9_h_padded(&pad, &mut h_s22[off..off + sw]);
-                        pad[RADIUS..RADIUS + sw].copy_from_slice(&tmp_cr[..sw]);
-                        blur9_h_padded(&pad, &mut h_s12[off..off + sw]);
-                    }
-                }
-                let mut sums = [(0.0f64, 0.0f64); 3];
-                let z = &zeros[..sw];
-                for y in 0..sh {
-                    let off = y * sw;
-                    let m_rows: [&[f32]; TAPS] = core::array::from_fn(|k| {
-                        let iy = y as isize + k as isize - RADIUS as isize;
-                        if iy < 0 || iy >= sh as isize {
-                            z
-                        } else {
-                            let uy = iy as usize;
-                            &h_mu[uy * sw..(uy + 1) * sw]
-                        }
-                    });
-                    blur9_v_1(m_rows, &mut row_mu2[..sw]);
-                    if mp == 3 {
-                        let s2_rows: [&[f32]; TAPS] = core::array::from_fn(|k| {
-                            let iy = y as isize + k as isize - RADIUS as isize;
-                            if iy < 0 || iy >= sh as isize {
-                                z
-                            } else {
-                                let uy = iy as usize;
-                                &h_s22[uy * sw..(uy + 1) * sw]
-                            }
-                        });
-                        blur9_v_1(s2_rows, &mut row_s22[..sw]);
-                        let s12_rows: [&[f32]; TAPS] = core::array::from_fn(|k| {
-                            let iy = y as isize + k as isize - RADIUS as isize;
-                            if iy < 0 || iy >= sh as isize {
-                                z
-                            } else {
-                                let uy = iy as usize;
-                                &h_s12[uy * sw..(uy + 1) * sw]
-                            }
-                        });
-                        blur9_v_1(s12_rows, &mut row_s12[..sw]);
-                    }
-                    let d = eval_maps_row(
-                        rc.active,
-                        &rc.xyb1[off..off + sw],
-                        &rc.mu1[off..off + sw],
-                        if rc.active[0] {
-                            &rc.s11[off..off + sw]
-                        } else {
-                            &[]
-                        },
-                        &xyb2[off..off + sw],
-                        &row_mu2[..sw],
-                        &row_s22[..sw],
-                        &row_s12[..sw],
-                        z,
-                        z,
-                        z,
-                    );
-                    for m in 0..3 {
-                        sums[m].0 += d[m].0;
-                        sums[m].1 += d[m].1;
-                    }
-                }
-                let base = weight_base(c, s, n_scales);
-                for m in 0..3 {
-                    if rc.active[m] {
-                        let l1 = (sums[m].0 * inv_n).max(0.0);
-                        let l4 = (sums[m].1 * inv_n).max(0.0).sqrt().sqrt();
-                        weighted_sum += WEIGHT[base + m] * l1 + WEIGHT[base + 3 + m] * l4;
-                    }
-                }
-            }
-            if let Some(next) = next_lin {
-                lin = next;
-            }
-        }
-
-        Ok(weighted_sum)
+        let mut scratch = CompareScratch::default();
+        self.compare_strided_into(candidate.into(), &mut scratch, false, &enough::Unstoppable)
     }
 
     /// One-shot full-frame comparison returning both the SSIMULACRA2 score and
@@ -1422,102 +1414,236 @@ impl IncrementalRef {
         &self,
         candidate: LinearPlanes<'_>,
     ) -> Result<(f64, Vec<f32>), Ssimulacra2Error> {
+        let mut scratch = CompareScratch::default();
+        let ws =
+            self.compare_strided_into(candidate.into(), &mut scratch, true, &enough::Unstoppable)?;
+        let npix0 = self.inner.width * self.inner.height;
+        scratch.full_map.truncate(npix0);
+        Ok((ws, scratch.full_map))
+    }
+
+    /// Full-frame comparison reusing `scratch` (zero steady-state allocations
+    /// for both score-only and spatial map requests) and borrowing scale-0
+    /// `candidate` directly with independent per-plane strides.
+    ///
+    /// When `want_map` is true, the `width * height` error map is written to
+    /// `scratch.full_map[..width * height]`. When `want_map` is false, map
+    /// buffers are never allocated or touched.
+    pub(crate) fn compare_strided_into(
+        &self,
+        candidate: StridedLinearPlanes<'_>,
+        scratch: &mut CompareScratch,
+        want_map: bool,
+        stop: &dyn enough::Stop,
+    ) -> Result<f64, Ssimulacra2Error> {
+        if want_map {
+            self.compare_strided_into_impl::<true>(candidate, scratch, stop)
+        } else {
+            self.compare_strided_into_impl::<false>(candidate, scratch, stop)
+        }
+    }
+
+    fn compare_strided_into_impl<const WANT_MAP: bool>(
+        &self,
+        candidate: StridedLinearPlanes<'_>,
+        scratch: &mut CompareScratch,
+        stop: &dyn enough::Stop,
+    ) -> Result<f64, Ssimulacra2Error> {
+        let stop = stop.may_stop().then_some(stop);
         if candidate.width != self.inner.width || candidate.height != self.inner.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
+        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+
         let n_scales = self.inner.scales.len();
-        let mut lin: [Vec<f32>; 3] = core::array::from_fn(|c| {
-            let mut v = Vec::with_capacity(candidate.width * candidate.height);
-            for y in 0..candidate.height {
-                v.extend_from_slice(candidate.row(c, y));
-            }
-            v
-        });
         let w0 = self.inner.width;
         let h0 = self.inner.height;
         let npix0 = w0 * h0;
-        let mut h_mu = vec![0.0f32; npix0];
-        let mut h_s22 = vec![0.0f32; npix0];
-        let mut h_s12 = vec![0.0f32; npix0];
-        let mut pad = Vec::with_capacity(w0 + 2 * RADIUS);
-        let mut row_mu2 = vec![0.0f32; w0];
-        let mut row_s22 = vec![0.0f32; w0];
-        let mut row_s12 = vec![0.0f32; w0];
-        let mut tmp_sq = vec![0.0f32; w0];
-        let mut tmp_cr = vec![0.0f32; w0];
-        let zeros = vec![0.0f32; w0];
 
-        let mut map_ssim = vec![0.0f32; npix0];
-        let mut map_art = vec![0.0f32; npix0];
-        let mut map_det = vec![0.0f32; npix0];
-        let mut scale_acc = vec![0.0f32; npix0];
-        let mut full_map = vec![0.0f32; npix0];
+        for c in 0..3 {
+            ensure_buf(&mut scratch.xyb[c], npix0)?;
+        }
+        if n_scales > 1 {
+            let s1 = &self.inner.scales[1];
+            let npix1 = s1.w * s1.h;
+            for c in 0..3 {
+                ensure_buf(&mut scratch.lin_next[c], npix1)?;
+                if n_scales > 2 {
+                    ensure_buf(&mut scratch.lin_cur[c], npix1)?;
+                }
+            }
+        }
+        ensure_buf(&mut scratch.h_mu, npix0)?;
+        ensure_buf(&mut scratch.h_s22, npix0)?;
+        ensure_buf(&mut scratch.h_s12, npix0)?;
+        ensure_buf(&mut scratch.pad, w0 + 2 * RADIUS)?;
+        ensure_buf(&mut scratch.row_mu2, w0)?;
+        ensure_buf(&mut scratch.row_s22, w0)?;
+        ensure_buf(&mut scratch.row_s12, w0)?;
+        ensure_buf(&mut scratch.tmp_sq, w0)?;
+        ensure_buf(&mut scratch.tmp_cr, w0)?;
+        if scratch.zeros.len() < w0 {
+            scratch
+                .zeros
+                .try_reserve(w0 - scratch.zeros.len())
+                .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
+            scratch.zeros.resize(w0, 0.0);
+        }
+
+        if WANT_MAP {
+            ensure_buf(&mut scratch.map_ssim, npix0)?;
+            ensure_buf(&mut scratch.map_art, npix0)?;
+            ensure_buf(&mut scratch.map_det, npix0)?;
+            ensure_buf(&mut scratch.scale_acc, npix0)?;
+            ensure_buf(&mut scratch.full_map, npix0)?;
+        }
 
         let mut weighted_sum = 0.0f64;
 
         for (s, rs) in self.inner.scales.iter().enumerate() {
+            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
             let (sw, sh) = (rs.w, rs.h);
-            let next_lin = if s + 1 < n_scales {
-                let ns = &self.inner.scales[s + 1];
-                Some(core::array::from_fn(|c| {
-                    let mut dst = vec![0.0f32; ns.w * ns.h];
-                    downsample_plane_full(&lin[c], sw, sh, &mut dst);
-                    dst
-                }))
-            } else {
-                None
-            };
-
             let npix = sw * sh;
-            let mut xyb: [Vec<f32>; 3] =
-                [vec![0.0f32; npix], vec![0.0f32; npix], vec![0.0f32; npix]];
-            for y in 0..sh {
-                let off = y * sw;
-                let (x0, rest) = xyb.split_at_mut(1);
+
+            if s + 1 < n_scales {
+                let ns = &self.inner.scales[s + 1];
+                let nnpix = ns.w * ns.h;
+                for c in 0..3 {
+                    if s == 0 {
+                        downsample_plane_strided(
+                            candidate.planes[c],
+                            sw,
+                            sh,
+                            candidate.strides[c],
+                            &mut scratch.lin_next[c][..nnpix],
+                        );
+                    } else {
+                        downsample_plane_full(
+                            &scratch.lin_cur[c][..npix],
+                            sw,
+                            sh,
+                            &mut scratch.lin_next[c][..nnpix],
+                        );
+                    }
+                }
+            }
+
+            {
+                let (x0, rest) = scratch.xyb.split_at_mut(1);
                 let (y0, b0) = rest.split_at_mut(1);
-                linear_to_xyb_row(
-                    &lin[0][off..off + sw],
-                    &lin[1][off..off + sw],
-                    &lin[2][off..off + sw],
-                    &mut x0[0][off..off + sw],
-                    &mut y0[0][off..off + sw],
-                    &mut b0[0][off..off + sw],
-                );
+                let x_out = &mut x0[0][..npix];
+                let y_out = &mut y0[0][..npix];
+                let b_out = &mut b0[0][..npix];
+                if s == 0 {
+                    for y in 0..sh {
+                        if y & 63 == 0 {
+                            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                        }
+                        let off = y * sw;
+                        linear_to_xyb_row(
+                            candidate.row(0, y),
+                            candidate.row(1, y),
+                            candidate.row(2, y),
+                            &mut x_out[off..off + sw],
+                            &mut y_out[off..off + sw],
+                            &mut b_out[off..off + sw],
+                        );
+                    }
+                } else {
+                    let r_in = &scratch.lin_cur[0][..npix];
+                    let g_in = &scratch.lin_cur[1][..npix];
+                    let b_in = &scratch.lin_cur[2][..npix];
+                    for y in 0..sh {
+                        if y & 63 == 0 {
+                            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                        }
+                        let off = y * sw;
+                        linear_to_xyb_row(
+                            &r_in[off..off + sw],
+                            &g_in[off..off + sw],
+                            &b_in[off..off + sw],
+                            &mut x_out[off..off + sw],
+                            &mut y_out[off..off + sw],
+                            &mut b_out[off..off + sw],
+                        );
+                    }
+                }
             }
 
             let inv_n = 1.0 / npix as f64;
-            pad.resize(sw + 2 * RADIUS, 0.0);
+            let pad_len = sw + 2 * RADIUS;
+            let pad = &mut scratch.pad[..pad_len];
             pad[..RADIUS].fill(0.0);
             pad[RADIUS + sw..].fill(0.0);
-            scale_acc[..npix].fill(0.0);
+
+            let h_mu = &mut scratch.h_mu[..npix];
+            let h_s22 = &mut scratch.h_s22[..npix];
+            let h_s12 = &mut scratch.h_s12[..npix];
+            let row_mu2 = &mut scratch.row_mu2[..sw];
+            let row_s22 = &mut scratch.row_s22[..sw];
+            let row_s12 = &mut scratch.row_s12[..sw];
+            let tmp_sq = &mut scratch.tmp_sq[..sw];
+            let tmp_cr = &mut scratch.tmp_cr[..sw];
+            let z = &scratch.zeros[..sw];
+            let scale_acc = if WANT_MAP {
+                let s_acc = &mut scratch.scale_acc[..npix];
+                s_acc.fill(0.0);
+                s_acc
+            } else {
+                &mut [][..]
+            };
+            let map_ssim = if WANT_MAP {
+                &mut scratch.map_ssim[..npix]
+            } else {
+                &mut [][..]
+            };
+            let map_art = if WANT_MAP {
+                &mut scratch.map_art[..npix]
+            } else {
+                &mut [][..]
+            };
+            let map_det = if WANT_MAP {
+                &mut scratch.map_det[..npix]
+            } else {
+                &mut [][..]
+            };
 
             for c in 0..3 {
+                stop.check().map_err(Ssimulacra2Error::Cancelled)?;
                 let rc = &rs.channels[c];
                 let mp = moment_planes(rc.active);
                 if mp == 0 {
                     continue;
                 }
-                let xyb2 = &xyb[c];
+                let xyb2 = &scratch.xyb[c][..npix];
                 for y in 0..sh {
+                    if y & 63 == 0 {
+                        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                    }
                     let off = y * sw;
                     pad[RADIUS..RADIUS + sw].copy_from_slice(&xyb2[off..off + sw]);
-                    blur9_h_padded(&pad, &mut h_mu[off..off + sw]);
+                    blur9_h_padded(pad, &mut h_mu[off..off + sw]);
                     if mp == 3 {
                         mul_moments(
                             &xyb2[off..off + sw],
                             &rc.xyb1[off..off + sw],
-                            &mut tmp_sq[..sw],
-                            &mut tmp_cr[..sw],
+                            tmp_sq,
+                            tmp_cr,
                         );
-                        pad[RADIUS..RADIUS + sw].copy_from_slice(&tmp_sq[..sw]);
-                        blur9_h_padded(&pad, &mut h_s22[off..off + sw]);
-                        pad[RADIUS..RADIUS + sw].copy_from_slice(&tmp_cr[..sw]);
-                        blur9_h_padded(&pad, &mut h_s12[off..off + sw]);
+                        pad[RADIUS..RADIUS + sw].copy_from_slice(tmp_sq);
+                        blur9_h_padded(pad, &mut h_s22[off..off + sw]);
+                        pad[RADIUS..RADIUS + sw].copy_from_slice(tmp_cr);
+                        blur9_h_padded(pad, &mut h_s12[off..off + sw]);
                     }
                 }
                 let mut sums = [(0.0f64, 0.0f64); 3];
-                let z = &zeros[..sw];
+                let h_mu_ro: &[f32] = h_mu;
+                let h_s22_ro: &[f32] = h_s22;
+                let h_s12_ro: &[f32] = h_s12;
                 for y in 0..sh {
+                    if y & 63 == 0 {
+                        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                    }
                     let off = y * sw;
                     let m_rows: [&[f32]; TAPS] = core::array::from_fn(|k| {
                         let iy = y as isize + k as isize - RADIUS as isize;
@@ -1525,10 +1651,10 @@ impl IncrementalRef {
                             z
                         } else {
                             let uy = iy as usize;
-                            &h_mu[uy * sw..(uy + 1) * sw]
+                            &h_mu_ro[uy * sw..(uy + 1) * sw]
                         }
                     });
-                    blur9_v_1(m_rows, &mut row_mu2[..sw]);
+                    blur9_v_1(m_rows, row_mu2);
                     if mp == 3 {
                         let s2_rows: [&[f32]; TAPS] = core::array::from_fn(|k| {
                             let iy = y as isize + k as isize - RADIUS as isize;
@@ -1536,51 +1662,71 @@ impl IncrementalRef {
                                 z
                             } else {
                                 let uy = iy as usize;
-                                &h_s22[uy * sw..(uy + 1) * sw]
+                                &h_s22_ro[uy * sw..(uy + 1) * sw]
                             }
                         });
-                        blur9_v_1(s2_rows, &mut row_s22[..sw]);
+                        blur9_v_1(s2_rows, row_s22);
                         let s12_rows: [&[f32]; TAPS] = core::array::from_fn(|k| {
                             let iy = y as isize + k as isize - RADIUS as isize;
                             if iy < 0 || iy >= sh as isize {
                                 z
                             } else {
                                 let uy = iy as usize;
-                                &h_s12[uy * sw..(uy + 1) * sw]
+                                &h_s12_ro[uy * sw..(uy + 1) * sw]
                             }
                         });
-                        blur9_v_1(s12_rows, &mut row_s12[..sw]);
+                        blur9_v_1(s12_rows, row_s12);
                     }
-                    let d = update_maps_row(
-                        rc.active,
-                        false,
-                        &rc.xyb1[off..off + sw],
-                        &rc.mu1[off..off + sw],
-                        if rc.active[0] {
-                            &rc.s11[off..off + sw]
-                        } else {
-                            &[]
-                        },
-                        &xyb2[off..off + sw],
-                        &row_mu2[..sw],
-                        &row_s22[..sw],
-                        &row_s12[..sw],
-                        if rc.active[0] {
-                            &mut map_ssim[off..off + sw]
-                        } else {
-                            &mut []
-                        },
-                        if rc.active[1] {
-                            &mut map_art[off..off + sw]
-                        } else {
-                            &mut []
-                        },
-                        if rc.active[2] {
-                            &mut map_det[off..off + sw]
-                        } else {
-                            &mut []
-                        },
-                    );
+                    let d = if WANT_MAP {
+                        update_maps_row(
+                            rc.active,
+                            false,
+                            &rc.xyb1[off..off + sw],
+                            &rc.mu1[off..off + sw],
+                            if rc.active[0] {
+                                &rc.s11[off..off + sw]
+                            } else {
+                                &[]
+                            },
+                            &xyb2[off..off + sw],
+                            row_mu2,
+                            row_s22,
+                            row_s12,
+                            if rc.active[0] {
+                                &mut map_ssim[off..off + sw]
+                            } else {
+                                &mut []
+                            },
+                            if rc.active[1] {
+                                &mut map_art[off..off + sw]
+                            } else {
+                                &mut []
+                            },
+                            if rc.active[2] {
+                                &mut map_det[off..off + sw]
+                            } else {
+                                &mut []
+                            },
+                        )
+                    } else {
+                        eval_maps_row(
+                            rc.active,
+                            &rc.xyb1[off..off + sw],
+                            &rc.mu1[off..off + sw],
+                            if rc.active[0] {
+                                &rc.s11[off..off + sw]
+                            } else {
+                                &[]
+                            },
+                            &xyb2[off..off + sw],
+                            row_mu2,
+                            row_s22,
+                            row_s12,
+                            z,
+                            z,
+                            z,
+                        )
+                    };
                     for m in 0..3 {
                         sums[m].0 += d[m].0;
                         sums[m].1 += d[m].1;
@@ -1594,68 +1740,72 @@ impl IncrementalRef {
                         let l1 = (sums[m].0 * inv_n).max(0.0);
                         let l4 = (sums[m].1 * inv_n).max(0.0).sqrt().sqrt();
                         weighted_sum += WEIGHT[base + m] * l1 + WEIGHT[base + 3 + m] * l4;
-                        w1[m] = WEIGHT[base + m] * inv_n;
-                        if sums[m].1 > 0.0 {
-                            w4[m] = WEIGHT[base + 3 + m] * l4 / sums[m].1;
+                        if WANT_MAP {
+                            w1[m] = WEIGHT[base + m] * inv_n;
+                            if sums[m].1 > 0.0 {
+                                w4[m] = WEIGHT[base + 3 + m] * l4 / sums[m].1;
+                            }
                         }
                     }
                 }
-                if rc.active[0] && (w1[0] > 0.0 || w4[0] > 0.0) {
-                    for i in 0..npix {
-                        let v = f64::from(map_ssim[i]);
-                        scale_acc[i] += (w1[0] * v + w4[0] * to_4th(v)) as f32;
+                if WANT_MAP {
+                    if rc.active[0] && (w1[0] > 0.0 || w4[0] > 0.0) {
+                        accumulate_scale_map(scale_acc, map_ssim, w1[0], w4[0]);
                     }
-                }
-                if rc.active[1] && (w1[1] > 0.0 || w4[1] > 0.0) {
-                    for i in 0..npix {
-                        let v = f64::from(map_art[i]);
-                        scale_acc[i] += (w1[1] * v + w4[1] * to_4th(v)) as f32;
+                    if rc.active[1] && (w1[1] > 0.0 || w4[1] > 0.0) {
+                        accumulate_scale_map(scale_acc, map_art, w1[1], w4[1]);
                     }
-                }
-                if rc.active[2] && (w1[2] > 0.0 || w4[2] > 0.0) {
-                    for i in 0..npix {
-                        let v = f64::from(map_det[i]);
-                        scale_acc[i] += (w1[2] * v + w4[2] * to_4th(v)) as f32;
+                    if rc.active[2] && (w1[2] > 0.0 || w4[2] > 0.0) {
+                        accumulate_scale_map(scale_acc, map_det, w1[2], w4[2]);
                     }
                 }
             }
 
-            if s == 0 {
-                for i in 0..npix0 {
-                    full_map[i] += scale_acc[i];
-                }
-            } else {
-                let step = 1usize << s;
-                for sy in 0..sh {
-                    let y0 = sy * step;
-                    let y1 = (y0 + step).min(h0);
-                    let bh = y1 - y0;
-                    for sx in 0..sw {
-                        let x0 = sx * step;
-                        let x1 = (x0 + step).min(w0);
-                        let share = scale_acc[sy * sw + sx] / (bh * (x1 - x0)) as f32;
-                        for y in y0..y1 {
-                            let row = &mut full_map[y * w0 + x0..y * w0 + x1];
-                            for dst in row {
-                                *dst += share;
+            if WANT_MAP {
+                let full_map = &mut scratch.full_map[..npix0];
+                if s == 0 {
+                    full_map.copy_from_slice(scale_acc);
+                } else {
+                    let step = 1usize << s;
+                    for sy in 0..sh {
+                        let y0 = sy * step;
+                        let y1 = (y0 + step).min(h0);
+                        let bh = y1 - y0;
+                        for sx in 0..sw {
+                            let x0 = sx * step;
+                            let x1 = (x0 + step).min(w0);
+                            let share = scale_acc[sy * sw + sx] / (bh * (x1 - x0)) as f32;
+                            for y in y0..y1 {
+                                let row = &mut full_map[y * w0 + x0..y * w0 + x1];
+                                for dst in row {
+                                    *dst += share;
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if let Some(next) = next_lin {
-                lin = next;
+            if s + 1 < n_scales {
+                core::mem::swap(&mut scratch.lin_cur, &mut scratch.lin_next);
             }
         }
 
-        Ok((weighted_sum, full_map))
+        Ok(weighted_sum)
     }
 
     /// Initialize an incremental state from a baseline distorted image.
     pub fn incremental(
         &self,
         initial: LinearPlanes<'_>,
+    ) -> Result<IncrementalState, Ssimulacra2Error> {
+        IncrementalState::new(self.clone(), initial.into())
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn incremental_strided(
+        &self,
+        initial: StridedLinearPlanes<'_>,
     ) -> Result<IncrementalState, Ssimulacra2Error> {
         IncrementalState::new(self.clone(), initial)
     }
@@ -1902,7 +2052,10 @@ impl EvalScratch {
 }
 
 impl IncrementalState {
-    fn new(reference: IncrementalRef, initial: LinearPlanes<'_>) -> Result<Self, Ssimulacra2Error> {
+    fn new(
+        reference: IncrementalRef,
+        initial: StridedLinearPlanes<'_>,
+    ) -> Result<Self, Ssimulacra2Error> {
         let ref_data = reference.inner;
         if initial.width != ref_data.width || initial.height != ref_data.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
@@ -2200,6 +2353,24 @@ impl IncrementalState {
         patch: LinearPlanes<'_>,
         scratch: &mut EvalScratch,
     ) -> Result<(f64, f64), Ssimulacra2Error> {
+        let mut compare_scratch = CompareScratch::default();
+        self.eval_patch_with_sum_strided(
+            rect,
+            patch.into(),
+            scratch,
+            &mut compare_scratch,
+            &enough::Unstoppable,
+        )
+    }
+
+    pub(crate) fn eval_patch_with_sum_strided(
+        &mut self,
+        rect: Rect,
+        patch: StridedLinearPlanes<'_>,
+        scratch: &mut EvalScratch,
+        compare_scratch: &mut CompareScratch,
+        stop: &dyn enough::Stop,
+    ) -> Result<(f64, f64), Ssimulacra2Error> {
         let rect = rect.clamp(self.reference.width, self.reference.height);
         if rect.is_empty() {
             return Ok((self.score(), self.weighted_sum));
@@ -2213,7 +2384,7 @@ impl IncrementalState {
             let reference = IncrementalRef {
                 inner: self.reference.clone(),
             };
-            let total = reference.compare_weighted_sum(patch)?;
+            let total = reference.compare_strided_into(patch, compare_scratch, false, stop)?;
             return Ok((score_from_weighted_sum(total), total));
         }
         let area0 = rect.width() * rect.height();
@@ -2237,6 +2408,14 @@ impl IncrementalState {
         &mut self,
         rect: Rect,
         patch: LinearPlanes<'_>,
+    ) -> Result<f64, Ssimulacra2Error> {
+        self.apply_patch_strided(rect, patch.into())
+    }
+
+    pub(crate) fn apply_patch_strided(
+        &mut self,
+        rect: Rect,
+        patch: StridedLinearPlanes<'_>,
     ) -> Result<f64, Ssimulacra2Error> {
         let rect = rect.clamp(self.reference.width, self.reference.height);
         if rect.is_empty() {

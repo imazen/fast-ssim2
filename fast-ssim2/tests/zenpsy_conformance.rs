@@ -2,10 +2,10 @@
 
 use fast_ssim2::zenpsy::{MAP_KEY, SCORE_KEY, Ssimulacra2, WEIGHTED_SUM_KEY};
 use zenpsy_api::zenpixels::{
-    ColorSpace, PixelRect, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleType,
+    ColorSpace, PixelRect, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleStride, SampleType,
 };
 use zenpsy_api::{
-    DynPrepareReference, Erased, EvalOpts, FrameView, PatchDecision, PatchSession,
+    DynPrepareReference, Erased, EvalOpts, Evaluation, FrameView, PatchDecision, PatchSession,
     prepare_reference,
 };
 use zenpsy_testkit::{
@@ -138,4 +138,132 @@ fn fast_ssim2_hot_patch_probe_allocates_zero_after_warmup() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn fast_ssim2_warm_reference_independent_strides_and_diffmap_allocate_zero() {
+    let (w, h) = (64u32, 48u32);
+    let strides = [w as usize + 1, w as usize + 3, w as usize + 5];
+    let mk_strided = |seed: usize| -> [Vec<f32>; 3] {
+        core::array::from_fn(|c| {
+            let s = strides[c];
+            // Fill padding with NaN so any out-of-active-row read fails validation.
+            let mut plane = vec![f32::NAN; (h as usize - 1) * s + w as usize];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    plane[y * s + x] =
+                        0.1 + (((y * 53 + x * 37 + c * 73 + seed * 19) % 251) as f32) / 300.0;
+                }
+            }
+            plane
+        })
+    };
+    fn as_frame<'a>(buf: &'a [Vec<f32>; 3], w: u32, h: u32, strides: [usize; 3]) -> FrameView<'a> {
+        let p0 = PlaneView::from_samples_strided(
+            &buf[0],
+            w,
+            h,
+            SampleStride(strides[0]),
+            PlaneFormat::new(PlaneRole::R, SampleType::F32),
+        )
+        .unwrap();
+        let p1 = PlaneView::from_samples_strided(
+            &buf[1],
+            w,
+            h,
+            SampleStride(strides[1]),
+            PlaneFormat::new(PlaneRole::G, SampleType::F32),
+        )
+        .unwrap();
+        let p2 = PlaneView::from_samples_strided(
+            &buf[2],
+            w,
+            h,
+            SampleStride(strides[2]),
+            PlaneFormat::new(PlaneRole::B, SampleType::F32),
+        )
+        .unwrap();
+        FrameView::from(
+            PlanarView::new(w, h, &[p0, p1, p2])
+                .unwrap()
+                .with_color(ColorSpace::LINEAR_SRGB),
+        )
+    }
+
+    let r_buf = mk_strided(1);
+    let c_buf = mk_strided(2);
+    let ref_v = as_frame(&r_buf, w, h, strides);
+    let cand_v = as_frame(&c_buf, w, h, strides);
+
+    let mut prepared = prepare_reference(&Ssimulacra2, &ref_v, EvalOpts::new()).unwrap();
+
+    // Verify owned evaluate vs borrowed with_evaluation match bit-for-bit on score + map.
+    let owned = prepared
+        .score(&cand_v, EvalOpts::new().with_map(MAP_KEY))
+        .unwrap();
+    let owned_score = owned.score(SCORE_KEY).unwrap().value;
+    let owned_ws = owned.score(WEIGHTED_SUM_KEY).unwrap().value;
+    let owned_map_view = owned.map(MAP_KEY).unwrap();
+    let owned_map: Vec<f32> = (0..h)
+        .flat_map(|y| owned_map_view.f32_row(y).unwrap().iter().copied())
+        .collect();
+
+    let mut lent_score = 0.0;
+    let mut lent_ws = 0.0;
+    let mut lent_map = Vec::new();
+    prepared
+        .with_evaluation(&cand_v, EvalOpts::new().with_map(MAP_KEY), &mut |e| {
+            lent_score = e.score(SCORE_KEY).unwrap().value;
+            lent_ws = e.score(WEIGHTED_SUM_KEY).unwrap().value;
+            let mv = e.map(MAP_KEY).unwrap();
+            for y in 0..h {
+                lent_map.extend_from_slice(mv.f32_row(y).unwrap());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(lent_score.to_bits(), owned_score.to_bits());
+    assert_eq!(lent_ws.to_bits(), owned_ws.to_bits());
+    assert_eq!(lent_map, owned_map);
+
+    // Warm up score-only too, then prove 0 heap allocations in steady state for BOTH!
+    prepared
+        .with_evaluation(&cand_v, EvalOpts::new(), &mut |_| Ok(()))
+        .unwrap();
+
+    let info_score = allocation_counter::measure(|| {
+        prepared
+            .with_evaluation(&cand_v, EvalOpts::new(), &mut |e| {
+                assert_eq!(
+                    e.score(SCORE_KEY).unwrap().value.to_bits(),
+                    owned_score.to_bits()
+                );
+                Ok(())
+            })
+            .unwrap();
+    });
+    assert_eq!(
+        info_score.count_total, 0,
+        "steady-state score-only with_evaluation allocated {} times",
+        info_score.count_total
+    );
+
+    let info_map = allocation_counter::measure(|| {
+        prepared
+            .with_evaluation(&cand_v, EvalOpts::new().with_map(MAP_KEY), &mut |e| {
+                let mv = e.map(MAP_KEY).unwrap();
+                assert_eq!(mv.f32_row(0).unwrap().len(), w as usize);
+                assert_eq!(
+                    e.score(SCORE_KEY).unwrap().value.to_bits(),
+                    owned_score.to_bits()
+                );
+                Ok(())
+            })
+            .unwrap();
+    });
+    assert_eq!(
+        info_map.count_total, 0,
+        "steady-state map with_evaluation allocated {} times",
+        info_map.count_total
+    );
 }

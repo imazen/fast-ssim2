@@ -251,3 +251,72 @@ fn parallel_strips_require_rayon() {
         Err(Ssimulacra2Error::InvalidConfiguration(_))
     ));
 }
+
+#[test]
+fn banded_pixel_views_match_packed_bit_exact() {
+    let (w, h) = (32u32, 24u32);
+    let src_bytes: Vec<u8> = (0..(w * h * 3) as usize)
+        .map(|i| ((i * 37 + 13) % 251) as u8)
+        .collect();
+    let dst_bytes: Vec<u8> = src_bytes
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| v.wrapping_add(((i % 7) as u8).saturating_sub(3)))
+        .collect();
+
+    let mut src_banded = zenpixels::PixelBuf::new_banded(
+        w,
+        h,
+        PixelFormat::RGB8_SRGB,
+        zenpixels::BandSizing::RowsPerBand(5),
+    )
+    .unwrap();
+    let mut dst_banded = zenpixels::PixelBuf::new_banded(
+        w,
+        h,
+        PixelFormat::RGB8_SRGB,
+        zenpixels::BandSizing::RowsPerBand(7),
+    )
+    .unwrap();
+    assert!(src_banded.is_banded());
+    assert!(dst_banded.is_banded());
+    for y in 0..h {
+        let row_len = w as usize * 3;
+        src_banded
+            .row_mut(y)
+            .copy_from_slice(&src_bytes[y as usize * row_len..(y as usize + 1) * row_len]);
+        dst_banded
+            .row_mut(y)
+            .copy_from_slice(&dst_bytes[y as usize * row_len..(y as usize + 1) * row_len]);
+    }
+
+    let packed_s = rgb(&src_bytes, w, h);
+    let packed_d = rgb(&dst_bytes, w, h);
+    let banded_s = src_banded.as_view();
+    let banded_d = dst_banded.as_view();
+
+    for cfg in [Ssimulacra2Config::default(), Ssimulacra2Config::strips(8)] {
+        let expected = compute_ssimulacra2_with_config(&packed_s, &packed_d, &cfg).unwrap();
+        let actual = compute_ssimulacra2_with_config(&banded_s, &banded_d, &cfg).unwrap();
+        assert_eq!(actual.to_bits(), expected.to_bits(), "{cfg:?}");
+
+        let ref_p = Ssimulacra2Reference::new(&packed_s).unwrap();
+        let ref_b = Ssimulacra2Reference::new(&banded_s).unwrap();
+        assert_eq!(
+            ref_b
+                .compare_with_config(&banded_d, &cfg)
+                .unwrap()
+                .to_bits(),
+            ref_p
+                .compare_with_config(&packed_d, &cfg)
+                .unwrap()
+                .to_bits(),
+            "cached {cfg:?}"
+        );
+    }
+
+    let maps_p = fast_ssim2::compute_ssimulacra2_maps(&packed_s, &packed_d).unwrap();
+    let maps_b = fast_ssim2::compute_ssimulacra2_maps(&banded_s, &banded_d).unwrap();
+    assert_eq!(maps_b.score.to_bits(), maps_p.score.to_bits());
+    assert_eq!(maps_b.diffmap(), maps_p.diffmap());
+}

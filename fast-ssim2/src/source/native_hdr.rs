@@ -8,27 +8,30 @@
 use super::*;
 use zenpixels::Primaries;
 
-pub(crate) struct NativeInput {
-    encoded: [Vec<f32>; 3],
-    pub(crate) alpha: Option<Vec<f32>>,
+pub(crate) struct NativeView<'a> {
+    view: &'a PixelView<'a>,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) intensity_target: f32,
+    pub(crate) has_alpha: bool,
+    premult: bool,
+    bytes: usize,
+    bpp: usize,
+    gray: bool,
+    bgr: bool,
     transfer: Transfer,
     primaries: Primaries,
-    gray: bool,
 }
 
-impl NativeInput {
-    pub(crate) fn new(slice: &PixelView<'_>) -> Result<Self, Ssimulacra2Error> {
-        let d = slice.format();
-        let transfer = d.transfer().unwrap_or(Transfer::Unknown);
-        let primaries = d.primaries().unwrap_or(Primaries::Unknown);
-        if d.range().unwrap_or(SignalRange::Full) != SignalRange::Full {
-            return Err(Ssimulacra2Error::UnsupportedInput(
-                "native HDR requires full signal range",
-            ));
-        }
+impl<'a> NativeView<'a> {
+    pub(crate) fn new(
+        view: &'a PixelView<'a>,
+        primaries: Primaries,
+        transfer: Transfer,
+        alpha: AlphaMode,
+        diffuse_white: Option<zenpixels::DiffuseWhite>,
+    ) -> Result<Self, Ssimulacra2Error> {
+        let d = view.format();
         let (bytes, gray, bgr) = match d.layout() {
             SampleLayout::RGB8 | SampleLayout::RGBA8 | SampleLayout::RGBX8 => (1, false, false),
             SampleLayout::BGRA8 | SampleLayout::BGRX8 => (1, false, true),
@@ -63,90 +66,174 @@ impl NativeInput {
             Transfer::Hlg(_) => 1000.0,
             _ => 255.0,
         };
-        let intensity_target = d.diffuse_white().map_or(default_target, |w| w.nits());
+        let intensity_target = diffuse_white.map_or(default_target, |w| w.nits());
         if !intensity_target.is_finite() || intensity_target <= 0.0 {
             return Err(Ssimulacra2Error::UnsupportedInput(
                 "luminance anchor must be finite and positive",
             ));
         }
-        let (width, height) = (slice.width() as usize, slice.height() as usize);
-        let n = checked_dimensions(width, height)?;
-        let (data, stride) = packed_data(slice)?;
-        let bpp = d.layout().bytes_per_pixel();
-        let read = |p: &[u8]| match bytes {
-            1 => p[0] as f32 * (1.0 / 255.0),
-            2 => u16::from_ne_bytes([p[0], p[1]]) as f32 * (1.0 / 65535.0),
-            _ => f32::from_ne_bytes([p[0], p[1], p[2], p[3]]),
-        };
-        let mut encoded = core::array::from_fn(|_| Vec::with_capacity(n));
-        let mut alpha = matches!(d.alpha(), AlphaMode::Straight | AlphaMode::Premultiplied)
-            .then(|| Vec::with_capacity(n));
-        for y in 0..height {
-            for px in data[y * stride..][..width * bpp].chunks_exact(bpp) {
-                for (c, plane) in encoded.iter_mut().enumerate() {
-                    let c = if gray {
-                        0
-                    } else if bgr {
-                        2 - c
-                    } else {
-                        c
-                    };
-                    plane.push(read(&px[c * bytes..]));
-                }
-                if let Some(a) = &mut alpha {
-                    a.push(read(&px[(if gray { 1 } else { 3 }) * bytes..]));
-                }
-            }
-        }
+        let (width, height) = (view.width() as usize, view.height() as usize);
+        checked_dimensions(width, height)?;
+        let has_alpha = matches!(alpha, AlphaMode::Straight | AlphaMode::Premultiplied);
+        let premult = alpha == AlphaMode::Premultiplied;
         Ok(Self {
-            encoded,
-            alpha,
+            view,
             width,
             height,
             intensity_target,
+            has_alpha,
+            premult,
+            bytes,
+            bpp: d.layout().bytes_per_pixel(),
+            gray,
+            bgr,
             transfer,
             primaries,
-            gray,
         })
+    }
+
+    #[inline]
+    fn decode_pixel(&self, px: &[u8], bg: f32) -> [f32; 3] {
+        let (mut rgb, alpha) = match self.bytes {
+            1 => {
+                let a_u8 = if self.has_alpha {
+                    px[if self.gray { 1 } else { 3 }]
+                } else {
+                    255
+                };
+                let ch = |raw: u8| {
+                    let v = if self.premult {
+                        unpremul_u8(raw, a_u8)
+                    } else {
+                        raw
+                    };
+                    v as f32 * (1.0 / 255.0)
+                };
+                let rgb = if self.gray {
+                    [ch(px[0]); 3]
+                } else if self.bgr {
+                    [ch(px[2]), ch(px[1]), ch(px[0])]
+                } else {
+                    [ch(px[0]), ch(px[1]), ch(px[2])]
+                };
+                (rgb, self.has_alpha.then(|| a_u8 as f32 * (1.0 / 255.0)))
+            }
+            2 => {
+                let rd16 = |off: usize| u16::from_ne_bytes([px[off], px[off + 1]]);
+                let a_u16 = if self.has_alpha {
+                    rd16((if self.gray { 1 } else { 3 }) * 2)
+                } else {
+                    65535
+                };
+                let ch = |raw: u16| {
+                    let v = if self.premult {
+                        unpremul_u16(raw, a_u16)
+                    } else {
+                        raw
+                    };
+                    v as f32 * (1.0 / 65535.0)
+                };
+                let rgb = if self.gray {
+                    [ch(rd16(0)); 3]
+                } else if self.bgr {
+                    [ch(rd16(4)), ch(rd16(2)), ch(rd16(0))]
+                } else {
+                    [ch(rd16(0)), ch(rd16(2)), ch(rd16(4))]
+                };
+                (rgb, self.has_alpha.then(|| a_u16 as f32 * (1.0 / 65535.0)))
+            }
+            _ => {
+                let rdf = |off: usize| {
+                    f32::from_ne_bytes([px[off], px[off + 1], px[off + 2], px[off + 3]])
+                };
+                let a_f = if self.has_alpha {
+                    rdf((if self.gray { 1 } else { 3 }) * 4)
+                } else {
+                    1.0
+                };
+                let ch = |raw: f32| {
+                    if self.premult {
+                        unpremul_f32(raw, a_f)
+                    } else {
+                        raw
+                    }
+                };
+                let rgb = if self.gray {
+                    [ch(rdf(0)); 3]
+                } else if self.bgr {
+                    [ch(rdf(8)), ch(rdf(4)), ch(rdf(0))]
+                } else {
+                    [ch(rdf(0)), ch(rdf(4)), ch(rdf(8))]
+                };
+                (rgb, self.has_alpha.then_some(a_f))
+            }
+        };
+        if let Some(a) = alpha {
+            rgb = rgb.map(|v| a * v + (1.0 - a) * bg);
+        }
+        rgb = match self.transfer {
+            Transfer::Pq => {
+                let scale = if self.intensity_target == 10000.0 {
+                    1.0
+                } else {
+                    10000.0 / self.intensity_target
+                };
+                rgb.map(|v| scale * pq_decode(v))
+            }
+            Transfer::Hlg(_) => hlg_decode(rgb, self.primaries, self.intensity_target, self.gray),
+            _ => rgb,
+        };
+        if !self.gray {
+            rgb = gamut_to_srgb(rgb, self.primaries);
+        }
+        rgb
     }
 
     pub(crate) fn linearize(
         &self,
         bg: f32,
+        pad_to_8: bool,
         stop: &dyn enough::Stop,
     ) -> Result<[Vec<f32>; 3], enough::StopReason> {
-        let mut planes = self.encoded.clone();
-        for y in 0..self.height {
-            if y % 64 == 0 {
-                stop.check()?;
-            }
-            for i in y * self.width..(y + 1) * self.width {
-                let mut rgb = core::array::from_fn(|c| {
-                    let v = self.encoded[c][i];
-                    match &self.alpha {
-                        Some(a) => a[i] * v + (1.0 - a[i]) * bg,
-                        None => v,
-                    }
-                });
-                rgb = match self.transfer {
-                    Transfer::Pq => {
-                        let scale = if self.intensity_target == 10000.0 {
-                            1.0
-                        } else {
-                            10000.0 / self.intensity_target
-                        };
-                        rgb.map(|v| scale * pq_decode(v))
-                    }
-                    Transfer::Hlg(_) => {
-                        hlg_decode(rgb, self.primaries, self.intensity_target, self.gray)
-                    }
-                    _ => rgb,
-                };
-                if !self.gray {
-                    rgb = gamut_to_srgb(rgb, self.primaries);
+        let (ow, oh) = if pad_to_8 {
+            (self.width.max(8), self.height.max(8))
+        } else {
+            (self.width, self.height)
+        };
+        let n = ow * oh;
+        let mut planes = [
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        ];
+        let bpp = self.bpp;
+        if ow == self.width && oh == self.height {
+            for y in 0..self.height {
+                if y & 63 == 0 {
+                    stop.check()?;
                 }
-                for c in 0..3 {
-                    planes[c][i] = rgb[c];
+                let row = self.view.row(y as u32);
+                for px in row[..self.width * bpp].chunks_exact(bpp) {
+                    let rgb = self.decode_pixel(px, bg);
+                    planes[0].push(rgb[0]);
+                    planes[1].push(rgb[1]);
+                    planes[2].push(rgb[2]);
+                }
+            }
+        } else {
+            for y in 0..oh {
+                if y & 63 == 0 {
+                    stop.check()?;
+                }
+                let sy = crate::reflect_index(y, self.height);
+                let row = self.view.row(sy as u32);
+                for x in 0..ow {
+                    let sx = crate::reflect_index(x, self.width);
+                    let px = &row[sx * bpp..(sx + 1) * bpp];
+                    let rgb = self.decode_pixel(px, bg);
+                    planes[0].push(rgb[0]);
+                    planes[1].push(rgb[1]);
+                    planes[2].push(rgb[2]);
                 }
             }
         }

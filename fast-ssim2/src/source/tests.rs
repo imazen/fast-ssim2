@@ -10,12 +10,13 @@ fn linear_alpha_and_gray_respect_layout_and_stride() {
     let rgba = [
         0.2, 0.4, 0.6, 0.5, 99.0, 99.0, 99.0, 99.0, 0.8, 0.6, 0.4, 0.25,
     ];
-    let p = funnel(&floats(&rgba, PixelFormat::RGBAF32_LINEAR, 32)).unwrap();
-    let PreparedInput::Linear { planes, alpha, .. } = p else {
-        panic!("linear expected")
-    };
-    assert_eq!(planes, [vec![0.2, 0.8], vec![0.4, 0.6], vec![0.6, 0.4]]);
-    assert_eq!(alpha.unwrap(), [0.5, 0.25]);
+    let v = floats(&rgba, PixelFormat::RGBAF32_LINEAR, 32);
+    let p = validate_input(&v).unwrap();
+    assert!(p.has_alpha());
+    let bg0 = p.linearize_stop(0.0, false, &enough::Unstoppable).unwrap();
+    let bg1 = p.linearize_stop(1.0, false, &enough::Unstoppable).unwrap();
+    assert_eq!(bg0, [vec![0.1, 0.2], vec![0.2, 0.15], vec![0.3, 0.1]]);
+    assert_eq!(bg1, [vec![0.6, 0.95], vec![0.7, 0.9], vec![0.8, 0.85]]);
     for premult in [false, true] {
         let gray = if premult {
             [0.125, 0.5, 99.0, 99.0, 0.1875, 0.25]
@@ -33,22 +34,96 @@ fn linear_alpha_and_gray_respect_layout_and_stride() {
             AlphaMode::Straight
         })
         .unwrap();
-        let p = funnel(&floats(&gray, desc, 16)).unwrap();
-        let PreparedInput::Linear { planes, alpha, .. } = p else {
-            panic!("linear expected")
-        };
+        let v = floats(&gray, desc, 16);
+        let p = validate_input(&v).unwrap();
+        assert!(p.has_alpha());
+        let bg0 = p.linearize_stop(0.0, false, &enough::Unstoppable).unwrap();
+        let bg1 = p.linearize_stop(1.0, false, &enough::Unstoppable).unwrap();
         assert_eq!(
-            planes,
-            [vec![0.25, 0.75], vec![0.25, 0.75], vec![0.25, 0.75]]
+            bg0,
+            [
+                vec![0.125, 0.1875],
+                vec![0.125, 0.1875],
+                vec![0.125, 0.1875]
+            ]
         );
-        assert_eq!(alpha.unwrap(), [0.5, 0.25]);
+        assert_eq!(
+            bg1,
+            [
+                vec![0.625, 0.9375],
+                vec![0.625, 0.9375],
+                vec![0.625, 0.9375]
+            ]
+        );
     }
     let gray = [0.25, 99.0, 0.75];
-    let p = funnel(&floats(&gray, PixelFormat::GRAYF32_LINEAR, 8)).unwrap();
-    let PreparedInput::Linear { planes, .. } = p else {
-        panic!("linear expected")
-    };
-    assert_eq!(planes[0], [0.25, 0.75]);
+    let v = floats(&gray, PixelFormat::GRAYF32_LINEAR, 8);
+    let p = validate_input(&v).unwrap();
+    assert!(!p.has_alpha());
+    let lin = p.linearize_stop(0.5, false, &enough::Unstoppable).unwrap();
+    assert_eq!(lin[0], [0.25, 0.75]);
+    assert_eq!(lin[1], [0.25, 0.75]);
+    assert_eq!(lin[2], [0.25, 0.75]);
+}
+
+#[test]
+fn rejects_custom_primaries_non_rgb_spaces_and_srgb_diffuse_white() {
+    let bytes = [128u8; 8 * 8 * 3];
+    // Custom CIE 1931 primaries must not silently fall back to BT.709.
+    let custom = zenpixels::CustomPrimaries::new(
+        (0.7347, 0.2653),
+        (0.0, 1.0),
+        (0.0001, -0.077),
+        (0.3127, 0.3290),
+    )
+    .unwrap();
+    let custom_srgb = PixelFormat::new(
+        SampleLayout::RGB8,
+        ColorSpace::SRGB.with_custom_primaries(custom),
+    )
+    .unwrap();
+    let view = PixelView::new(&bytes, 8, 8, 24, &custom_srgb).unwrap();
+    assert!(matches!(
+        validate_input(&view),
+        Err(Ssimulacra2Error::UnsupportedInput(_))
+    ));
+
+    let floats_rgb = [0.5f32; 8 * 8 * 3];
+    let custom_lin = PixelFormat::new(
+        SampleLayout::RGBF32,
+        ColorSpace::LINEAR_SRGB.with_custom_primaries(custom),
+    )
+    .unwrap();
+    let view = PixelView::new(bytemuck::cast_slice(&floats_rgb), 8, 8, 96, &custom_lin).unwrap();
+    assert!(matches!(
+        validate_input(&view),
+        Err(Ssimulacra2Error::UnsupportedInput(_))
+    ));
+
+    // Non-RGB/Gray color spaces (Oklab, Untagged) must be refused.
+    for fmt in [
+        PixelFormat::OKLAB_F32,
+        PixelFormat::new(
+            SampleLayout::RGBF32,
+            ColorSpace::untagged(3, AlphaMode::None),
+        )
+        .unwrap(),
+    ] {
+        let view = PixelView::new(bytemuck::cast_slice(&floats_rgb), 8, 8, 96, &fmt).unwrap();
+        assert!(matches!(
+            validate_input(&view),
+            Err(Ssimulacra2Error::UnsupportedInput(_))
+        ));
+    }
+
+    // Custom diffuse white on SDR sRGB must not be silently ignored.
+    let srgb_anchored =
+        PixelFormat::RGB8_SRGB.with_diffuse_white(zenpixels::DiffuseWhite::new(203.0).unwrap());
+    let view = PixelView::new(&bytes, 8, 8, 24, &srgb_anchored).unwrap();
+    assert!(matches!(
+        validate_input(&view),
+        Err(Ssimulacra2Error::UnsupportedInput(_))
+    ));
 }
 
 #[cfg(feature = "hdr-pu")]
@@ -114,12 +189,9 @@ fn hdr_layouts_decode_the_same_colors() {
                     bytes.resize(stride, 0xff);
                     bytes.extend_from_slice(&pixel);
                     let slice = PixelView::new(&bytes, 1, 2, stride, &desc).unwrap();
-                    let PreparedInput::Linear {
+                    let NitsInput {
                         planes, alpha: a, ..
-                    } = funnel_nits(&slice).unwrap()
-                    else {
-                        panic!("linear expected")
-                    };
+                    } = funnel_nits(&slice).unwrap();
                     let rgb = if gray { [0.2; 3] } else { [0.2, 0.4, 0.6] };
                     let expected = match transfer {
                         Transfer::Pq => rgb.map(pq_channel_to_nits),
@@ -143,14 +215,11 @@ fn hdr_layouts_decode_the_same_colors() {
                         }
                         let desc = PixelFormat::BGRA8_SRGB.with_transfer(transfer).unwrap();
                         let slice = PixelView::new(&bgr, 1, 2, stride, &desc).unwrap();
-                        let PreparedInput::Linear {
+                        let NitsInput {
                             planes: bgr_planes,
                             alpha: bgr_alpha,
                             ..
-                        } = funnel_nits(&slice).unwrap()
-                        else {
-                            panic!("linear expected")
-                        };
+                        } = funnel_nits(&slice).unwrap();
                         assert_eq!(planes, bgr_planes);
                         assert_eq!(a, bgr_alpha);
                     }
@@ -203,8 +272,10 @@ fn native_hdr_gray_power_keeps_cpp_rounding() {
             .unwrap(),
     )
     .unwrap();
-    let prepared = funnel(&image).unwrap();
-    let linear = crate::linearize_prepared(&prepared, 1, 0.5);
+    let prepared = validate_input(&image).unwrap();
+    let linear = prepared
+        .linearize_stop(0.5, false, &enough::Unstoppable)
+        .unwrap();
     for plane in &linear {
         assert_eq!(plane[0].to_bits(), 0x3508bc8e);
     }
@@ -283,8 +354,10 @@ fn native_hdr_frontend_matches_cpp() {
                 .with_diffuse_white(zenpixels::DiffuseWhite::new(target).unwrap()),
         )
         .unwrap();
-        let prepared = funnel(&image).unwrap();
-        let linear = crate::linearize_prepared(&prepared, 1, bg);
+        let prepared = validate_input(&image).unwrap();
+        let linear = prepared
+            .linearize_stop(bg, false, &enough::Unstoppable)
+            .unwrap();
         for c in 0..3 {
             assert_eq!(
                 linear[c][0].to_bits(),
@@ -327,7 +400,6 @@ fn native_hdr_dense_frontend_matches_cpp() {
         fmt::Write,
         io::Write as IoWrite,
         process::{Command, Stdio},
-        sync::Arc,
     };
     let oracle =
         std::env::var_os("SSIM2_HDR_ORACLE").expect("SSIM2_HDR_ORACLE must name the C++ oracle");
@@ -433,8 +505,10 @@ fn native_hdr_dense_frontend_matches_cpp() {
                                 .with_diffuse_white(zenpixels::DiffuseWhite::new(target).unwrap()),
                         )
                         .unwrap();
-                        let prepared = funnel(&image).unwrap();
-                        let linear = crate::linearize_prepared(&prepared, 65536, *bg);
+                        let prepared = validate_input(&image).unwrap();
+                        let linear = prepared
+                            .linearize_stop(*bg, false, &enough::Unstoppable)
+                            .unwrap();
                         let mut xyb = linear.clone();
                         crate::pipeline::simd::planes_to_positive_xyb_matrix_simd(
                             &mut xyb,

@@ -34,7 +34,7 @@
 //! frontend; its pinned oracle and coverage are in `docs/native-hdr-parity.md`.
 
 pub mod gauss;
-mod lut8;
+pub(crate) mod lut8;
 pub mod maps;
 pub mod precompute;
 #[cfg(feature = "hdr-pu")]
@@ -138,6 +138,17 @@ impl EncodedSrgb {
             data,
             alpha,
         }
+    }
+
+    /// Reflect(mirror)-pad encoded planes up to `min` px on each axis,
+    /// moving `self` without cloning when already at least `min × min`.
+    #[allow(dead_code)]
+    pub(crate) fn into_reflect_padded(self, min: usize) -> Self {
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 || (w >= min && h >= min) {
+            return self;
+        }
+        self.reflect_padded(min)
     }
 
     /// Cheap clone for the no-pad case (data Vec is shared via clone —
@@ -807,18 +818,24 @@ pub(crate) fn compute_planar_intensity_impl(
     // gate dims (previous iteration's); `w`,`h` are the current scale's.
     let mut gw = width;
     let mut gh = height;
-    for _scale in 0..NUM_SCALES {
+    for scale in 0..NUM_SCALES {
         stop.check().map_err(crate::Ssimulacra2Error::Cancelled)?;
         if gw < 8 || gh < 8 {
             break;
         }
-        // Produce next scale's linear planes first, then convert the
-        // current linear planes to XYB *in place* — saves 6 plane
-        // allocations (lin1/lin2 clones) per scale.
-        let (lin1_next, nw, nh) = downsample_planes(&lin1, w, h);
-        stop.check().map_err(crate::Ssimulacra2Error::Cancelled)?;
-        let (lin2_next, _, _) = downsample_planes(&lin2, w, h);
-        stop.check().map_err(crate::Ssimulacra2Error::Cancelled)?;
+        // Produce next scale's linear planes first (only when another scale
+        // will run), then convert the current linear planes to XYB *in place*
+        // — saves 6 plane allocations (lin1/lin2 clones) per scale.
+        let has_next = scale + 1 < NUM_SCALES && w >= 8 && h >= 8;
+        let next = if has_next {
+            let (lin1_next, nw, nh) = downsample_planes(&lin1, w, h);
+            stop.check().map_err(crate::Ssimulacra2Error::Cancelled)?;
+            let (lin2_next, _, _) = downsample_planes(&lin2, w, h);
+            stop.check().map_err(crate::Ssimulacra2Error::Cancelled)?;
+            Some((lin1_next, lin2_next, nw, nh))
+        } else {
+            None
+        };
 
         let npix = w * h;
         let mut xyb1 = lin1;
@@ -1033,12 +1050,16 @@ pub(crate) fn compute_planar_intensity_impl(
             );
         }
 
-        lin1 = lin1_next;
-        lin2 = lin2_next;
-        gw = w;
-        gh = h;
-        w = nw;
-        h = nh;
+        if let Some((lin1_next, lin2_next, nw, nh)) = next {
+            lin1 = lin1_next;
+            lin2 = lin2_next;
+            gw = w;
+            gh = h;
+            w = nw;
+            h = nh;
+        } else {
+            break;
+        }
     }
 
     Ok(final_score(&scales))
