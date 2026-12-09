@@ -287,3 +287,27 @@ fn alpha_metadata_without_a_stored_channel_is_rejected() {
         }
     }
 }
+
+#[test]
+fn zenpixels_metadata_requires_supported_orientation_and_hlg_mode() {
+    let data = [0u16; 8 * 8 * 3];
+    let bytes = bytemuck::cast_slice(&data);
+    let rotated = PixelView::from_bytes(bytes, 8, 8, PixelFormat::RGB16_SRGB)
+        .unwrap()
+        .with_orientation(zenpixels::Orientation::Rotate90);
+    assert!(matches!(
+        compute_ssimulacra2(&rotated, &rotated),
+        Err(Ssimulacra2Error::UnsupportedInput(
+            "apply orientation before scoring"
+        ))
+    ));
+
+    let display_referred =
+        PixelView::from_bytes(bytes, 8, 8, PixelFormat::RGB16_BT2100_HLG_1000).unwrap();
+    assert!(matches!(
+        compute_ssimulacra2(&display_referred, &display_referred),
+        Err(Ssimulacra2Error::UnsupportedInput(
+            "native HLG scoring requires scene-referred input"
+        ))
+    ));
+}
