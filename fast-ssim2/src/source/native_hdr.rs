@@ -6,7 +6,7 @@
 //! PQ coefficients and HLG operation order follow bundled libjxl (BSD-3-Clause).
 
 use super::*;
-use zenpixels::ColorPrimaries;
+use zenpixels::Primaries;
 
 pub(crate) struct NativeInput {
     encoded: [Vec<f32>; 3],
@@ -14,84 +14,75 @@ pub(crate) struct NativeInput {
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) intensity_target: f32,
-    transfer: TransferFunction,
-    primaries: ColorPrimaries,
+    transfer: Transfer,
+    primaries: Primaries,
     gray: bool,
 }
 
 impl NativeInput {
-    pub(crate) fn new(slice: &PixelSlice<'_>) -> Result<Self, Ssimulacra2Error> {
-        validate_alpha_layout(slice)?;
-        let d = slice.descriptor();
-        if d.signal_range != SignalRange::Full {
+    pub(crate) fn new(slice: &PixelView<'_>) -> Result<Self, Ssimulacra2Error> {
+        let d = slice.format();
+        let transfer = d.transfer().unwrap_or(Transfer::Unknown);
+        let primaries = d.primaries().unwrap_or(Primaries::Unknown);
+        if d.range().unwrap_or(SignalRange::Full) != SignalRange::Full {
             return Err(Ssimulacra2Error::UnsupportedInput(
                 "native HDR requires full signal range",
             ));
         }
-        let (bytes, gray, bgr) = match d.format {
-            PixelFormat::Rgb8 | PixelFormat::Rgba8 | PixelFormat::Rgbx8 => (1, false, false),
-            PixelFormat::Bgra8 | PixelFormat::Bgrx8 => (1, false, true),
-            PixelFormat::Gray8 => (1, true, false),
-            PixelFormat::Rgb16 | PixelFormat::Rgba16 => (2, false, false),
-            PixelFormat::Gray16 | PixelFormat::GrayA16 => (2, true, false),
-            PixelFormat::RgbF32 | PixelFormat::RgbaF32 => (4, false, false),
-            PixelFormat::GrayF32 | PixelFormat::GrayAF32 => (4, true, false),
+        let (bytes, gray, bgr) = match d.layout() {
+            SampleLayout::RGB8 | SampleLayout::RGBA8 | SampleLayout::RGBX8 => (1, false, false),
+            SampleLayout::BGRA8 | SampleLayout::BGRX8 => (1, false, true),
+            SampleLayout::GRAY8 => (1, true, false),
+            SampleLayout::RGB16 | SampleLayout::RGBA16 => (2, false, false),
+            SampleLayout::GRAY16 | SampleLayout::GRAYA16 => (2, true, false),
+            SampleLayout::RGBF32 | SampleLayout::RGBAF32 => (4, false, false),
+            SampleLayout::GRAYF32 | SampleLayout::GRAYAF32 => (4, true, false),
             _ => {
                 return Err(Ssimulacra2Error::UnsupportedInput(
                     "unsupported native HDR pixel layout",
                 ));
             }
         };
-        if d.transfer == TransferFunction::Linear && bytes != 4 {
+        if transfer == Transfer::Linear && bytes != 4 {
             return Err(Ssimulacra2Error::UnsupportedInput(
                 "linear transfer requires an f32 format",
             ));
         }
         if !gray
             && !matches!(
-                d.primaries,
-                ColorPrimaries::Bt709 | ColorPrimaries::Bt2020 | ColorPrimaries::DisplayP3
+                primaries,
+                Primaries::Bt709 | Primaries::Bt2020 | Primaries::DisplayP3
             )
         {
             return Err(Ssimulacra2Error::UnsupportedInput(
                 "native HDR supports BT.709, BT.2020 and Display P3 primaries",
             ));
         }
-        let default_target = match d.transfer {
-            TransferFunction::Pq => 10000.0,
-            TransferFunction::Hlg => 1000.0,
+        let default_target = match transfer {
+            Transfer::Pq => 10000.0,
+            Transfer::Hlg(_) => 1000.0,
             _ => 255.0,
         };
-        let intensity_target = slice
-            .color_context()
-            .and_then(|c| c.diffuse_white)
-            .map_or(default_target, |w| w.nits());
+        let intensity_target = d.diffuse_white().map_or(default_target, |w| w.nits());
         if !intensity_target.is_finite() || intensity_target <= 0.0 {
             return Err(Ssimulacra2Error::UnsupportedInput(
                 "luminance anchor must be finite and positive",
             ));
         }
-        let (width, height) = (slice.width() as usize, slice.rows() as usize);
+        let (width, height) = (slice.width() as usize, slice.height() as usize);
         let n = checked_dimensions(width, height)?;
-        let data = if d.alpha == Some(AlphaMode::Premultiplied) {
-            Cow::Owned(unpremultiply(slice))
-        } else {
-            Cow::Borrowed(slice.as_strided_bytes())
-        };
-        let bpp = d.format.bytes_per_pixel();
+        let (data, stride) = packed_data(slice)?;
+        let bpp = d.layout().bytes_per_pixel();
         let read = |p: &[u8]| match bytes {
             1 => p[0] as f32 * (1.0 / 255.0),
             2 => u16::from_ne_bytes([p[0], p[1]]) as f32 * (1.0 / 65535.0),
             _ => f32::from_ne_bytes([p[0], p[1], p[2], p[3]]),
         };
         let mut encoded = core::array::from_fn(|_| Vec::with_capacity(n));
-        let mut alpha = matches!(
-            d.alpha,
-            Some(AlphaMode::Straight | AlphaMode::Premultiplied)
-        )
-        .then(|| Vec::with_capacity(n));
+        let mut alpha = matches!(d.alpha(), AlphaMode::Straight | AlphaMode::Premultiplied)
+            .then(|| Vec::with_capacity(n));
         for y in 0..height {
-            for px in data[y * slice.stride()..][..width * bpp].chunks_exact(bpp) {
+            for px in data[y * stride..][..width * bpp].chunks_exact(bpp) {
                 for (c, plane) in encoded.iter_mut().enumerate() {
                     let c = if gray {
                         0
@@ -113,8 +104,8 @@ impl NativeInput {
             width,
             height,
             intensity_target,
-            transfer: d.transfer,
-            primaries: d.primaries,
+            transfer,
+            primaries,
             gray,
         })
     }
@@ -138,7 +129,7 @@ impl NativeInput {
                     }
                 });
                 rgb = match self.transfer {
-                    TransferFunction::Pq => {
+                    Transfer::Pq => {
                         let scale = if self.intensity_target == 10000.0 {
                             1.0
                         } else {
@@ -146,7 +137,7 @@ impl NativeInput {
                         };
                         rgb.map(|v| scale * pq_decode(v))
                     }
-                    TransferFunction::Hlg => {
+                    Transfer::Hlg(_) => {
                         hlg_decode(rgb, self.primaries, self.intensity_target, self.gray)
                     }
                     _ => rgb,
@@ -197,7 +188,7 @@ fn hlg_inverse_oetf(v: f32) -> f32 {
     (scene as f32).copysign(v)
 }
 
-fn hlg_decode(rgb: [f32; 3], primaries: ColorPrimaries, target: f32, gray: bool) -> [f32; 3] {
+fn hlg_decode(rgb: [f32; 3], primaries: Primaries, target: f32, gray: bool) -> [f32; 3] {
     // Ingest expands grayscale into identical channels. Decode its single
     // stored channel once, as the reference CMS does, then expand the result.
     let mut rgb = if gray {
@@ -214,8 +205,8 @@ fn hlg_decode(rgb: [f32; 3], primaries: ColorPrimaries, target: f32, gray: bool)
         return [super::native_hdr_pow::powf(rgb[0], gamma); 3];
     }
     let lum = match primaries {
-        ColorPrimaries::Bt2020 => [0x3e8680a4, 0x3f2d9148, 0x3d72e65a],
-        ColorPrimaries::DisplayP3 => [0x3e6a784e, 0x3f3115c7, 0x3da2612d],
+        Primaries::Bt2020 => [0x3e8680a4, 0x3f2d9148, 0x3d72e65a],
+        Primaries::DisplayP3 => [0x3e6a784e, 0x3f3115c7, 0x3da2612d],
         _ => [0x3e59bee3, 0x3f37153b, 0x3d93d85f],
     }
     .map(f32::from_bits);
@@ -234,11 +225,11 @@ fn hlg_decode(rgb: [f32; 3], primaries: ColorPrimaries, target: f32, gray: bool)
 }
 
 #[allow(clippy::excessive_precision)] // Exact oracle-captured f64 coefficients.
-fn gamut_to_srgb(rgb: [f32; 3], primaries: ColorPrimaries) -> [f32; 3] {
+fn gamut_to_srgb(rgb: [f32; 3], primaries: Primaries) -> [f32; 3] {
     // Inverse destination ICC colorants times source ICC colorants, computed
     // in f64. These include the reference profiles' 15.16 quantization.
     let m = match primaries {
-        ColorPrimaries::Bt2020 => [
+        Primaries::Bt2020 => [
             [
                 1.6605489717172115,
                 -0.58764255219249795,
@@ -255,7 +246,7 @@ fn gamut_to_srgb(rgb: [f32; 3], primaries: ColorPrimaries) -> [f32; 3] {
                 1.1187154637140566,
             ],
         ],
-        ColorPrimaries::DisplayP3 => [
+        Primaries::DisplayP3 => [
             [
                 1.2249939720802692,
                 -0.22493976928479925,

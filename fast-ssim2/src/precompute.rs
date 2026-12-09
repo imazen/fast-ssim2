@@ -4,7 +4,7 @@
 
 use crate::pipeline::precompute::ReferenceCache;
 use crate::{MAX_IMAGE_PIXELS, Ssimulacra2Config, Ssimulacra2Error};
-use zenpixels::PixelSlice;
+use zenpixels::PixelView;
 
 /// Precomputed SSIMULACRA2 reference state for fast repeated comparisons.
 ///
@@ -39,7 +39,7 @@ impl Ssimulacra2Reference {
     ///   (0×0).
     /// - [`Ssimulacra2Error::ImageTooLarge`] if the (padded) image
     ///   exceeds [`MAX_IMAGE_PIXELS`].
-    pub fn new(source: &PixelSlice<'_>) -> Result<Self, Ssimulacra2Error> {
+    pub fn new(source: &PixelView<'_>) -> Result<Self, Ssimulacra2Error> {
         Self::new_with_config(source, &Ssimulacra2Config::default())
     }
 
@@ -49,7 +49,7 @@ impl Ssimulacra2Reference {
     /// `strip` must be `None`; otherwise returns
     /// [`crate::Ssimulacra2Error::InvalidConfiguration`].
     pub fn new_with_config(
-        source: &PixelSlice<'_>,
+        source: &PixelView<'_>,
         config: &Ssimulacra2Config<'_>,
     ) -> Result<Self, Ssimulacra2Error> {
         config.check_stop()?;
@@ -154,7 +154,7 @@ impl Ssimulacra2Reference {
     /// # Errors
     /// - [`Ssimulacra2Error::NonMatchingImageDimensions`] if dimensions
     ///   differ from the source used at construction.
-    pub fn compare(&self, distorted: &PixelSlice<'_>) -> Result<f64, Ssimulacra2Error> {
+    pub fn compare(&self, distorted: &PixelView<'_>) -> Result<f64, Ssimulacra2Error> {
         self.compare_with_config(distorted, &Ssimulacra2Config::default())
     }
 
@@ -167,7 +167,7 @@ impl Ssimulacra2Reference {
     /// As [`Self::compare`], plus [`Ssimulacra2Error::Cancelled`].
     pub fn compare_with_config(
         &self,
-        distorted: &PixelSlice<'_>,
+        distorted: &PixelView<'_>,
         config: &Ssimulacra2Config<'_>,
     ) -> Result<f64, Ssimulacra2Error> {
         config.check_stop()?;
@@ -252,7 +252,7 @@ impl Ssimulacra2Reference {
     /// As [`Self::compare`].
     pub fn compare_with_maps(
         &self,
-        distorted: &PixelSlice<'_>,
+        distorted: &PixelView<'_>,
     ) -> Result<crate::Ssimulacra2Maps, Ssimulacra2Error> {
         self.compare_with_maps_with_config(distorted, &Ssimulacra2Config::default())
     }
@@ -265,7 +265,7 @@ impl Ssimulacra2Reference {
     /// [`Ssimulacra2Error::InvalidConfiguration`] when `strip` is set.
     pub fn compare_with_maps_with_config(
         &self,
-        distorted: &PixelSlice<'_>,
+        distorted: &PixelView<'_>,
         config: &Ssimulacra2Config<'_>,
     ) -> Result<crate::Ssimulacra2Maps, Ssimulacra2Error> {
         config.check_stop()?;
@@ -382,26 +382,32 @@ fn pad_or_pass(planes: [Vec<f32>; 3], w: usize, h: usize, pw: usize, ph: usize) 
 mod tests {
     use super::*;
     use crate::{compute_ssimulacra2, compute_ssimulacra2_with_config};
-    use zenpixels::{PixelDescriptor, PixelSlice, TransferFunction};
+    use zenpixels::{PixelFormat, PixelView, Transfer};
 
-    fn srgb_f32(data: &[[f32; 3]], w: usize, h: usize) -> PixelSlice<'_> {
-        PixelSlice::new(
+    fn srgb_f32(data: &[[f32; 3]], w: usize, h: usize) -> PixelView<'_> {
+        PixelView::new(
             bytemuck::cast_slice(data),
             w as u32,
             h as u32,
             w * 12,
-            PixelDescriptor::RGBF32.with_transfer(TransferFunction::Srgb),
+            zenpixels::PixelFormat::new(
+                zenpixels::SampleLayout::RGBF32,
+                zenpixels::ColorSpace::LINEAR_SRGB,
+            )
+            .unwrap()
+            .with_transfer(Transfer::Srgb)
+            .unwrap(),
         )
         .unwrap()
     }
 
-    fn lin_f32(data: &[[f32; 3]], w: usize, h: usize) -> PixelSlice<'_> {
-        PixelSlice::new(
+    fn lin_f32(data: &[[f32; 3]], w: usize, h: usize) -> PixelView<'_> {
+        PixelView::new(
             bytemuck::cast_slice(data),
             w as u32,
             h as u32,
             w * 12,
-            PixelDescriptor::RGBF32_LINEAR,
+            PixelFormat::RGBF32_LINEAR,
         )
         .unwrap()
     }
@@ -806,12 +812,12 @@ mod planar_tests {
             let (ap, bp) = (planes(&a, w, h), planes(&b, w, h));
             let packed = |p: &[[f32; 3]]| {
                 Ssimulacra2Reference::new(
-                    &PixelSlice::new(
+                    &PixelView::new(
                         bytemuck::cast_slice(p),
                         w as u32,
                         h as u32,
                         w * 12,
-                        zenpixels::PixelDescriptor::RGBF32_LINEAR,
+                        zenpixels::PixelFormat::RGBF32_LINEAR,
                     )
                     .unwrap(),
                 )
@@ -825,12 +831,12 @@ mod planar_tests {
                         .unwrap();
                 let expected = source
                     .compare_with_config(
-                        &PixelSlice::new(
+                        &PixelView::new(
                             bytemuck::cast_slice(&b),
                             w as u32,
                             h as u32,
                             w * 12,
-                            zenpixels::PixelDescriptor::RGBF32_LINEAR,
+                            zenpixels::PixelFormat::RGBF32_LINEAR,
                         )
                         .unwrap(),
                         &config,
@@ -858,12 +864,12 @@ mod planar_tests {
                 assert_eq!(maps.score.to_bits(), expected.to_bits());
                 let old = source
                     .compare_with_maps_with_config(
-                        &PixelSlice::new(
+                        &PixelView::new(
                             bytemuck::cast_slice(&b),
                             w as u32,
                             h as u32,
                             w * 12,
-                            zenpixels::PixelDescriptor::RGBF32_LINEAR,
+                            zenpixels::PixelFormat::RGBF32_LINEAR,
                         )
                         .unwrap(),
                         &config,
@@ -996,8 +1002,7 @@ mod region_bounds_tests {
     #[test]
     fn planar_regions_cannot_expose_reflect_padding() {
         let bytes = vec![127; 7 * 8 * 3];
-        let pixels =
-            PixelSlice::new(&bytes, 7, 8, 21, zenpixels::PixelDescriptor::RGB8_SRGB).unwrap();
+        let pixels = PixelView::new(&bytes, 7, 8, 21, zenpixels::PixelFormat::RGB8_SRGB).unwrap();
         let reference = Ssimulacra2Reference::new(&pixels).unwrap();
         assert!(reference.check_planar_region((0, 0, 8, 8)).is_err());
     }

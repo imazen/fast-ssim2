@@ -2,7 +2,7 @@
 //! Native cached frontends must produce exact, completed leaf progress as well
 //! as preserving both stop reasons at every discovered checkpoint.
 use fast_ssim2::{
-    PixelDescriptor, PixelSlice, Ssimulacra2Config, Ssimulacra2Error, Ssimulacra2Reference,
+    PixelFormat, PixelView, Ssimulacra2Config, Ssimulacra2Error, Ssimulacra2Reference,
 };
 use how_far::StopReason;
 use zenpsy_testkit::{
@@ -24,11 +24,11 @@ fn cached_preparation_scores_and_maps_have_exact_progress() {
             .map(|i| (i * 31 % 253) as u8)
             .collect();
         let descriptor = if alpha {
-            PixelDescriptor::RGBA8_SRGB
+            PixelFormat::RGBA8_SRGB
         } else {
-            PixelDescriptor::RGB8_SRGB
+            PixelFormat::RGB8_SRGB
         };
-        let image = PixelSlice::new(&bytes, 8, 8, 8 * channels, descriptor).unwrap();
+        let image = PixelView::new(&bytes, 8, 8, 8 * channels, descriptor).unwrap();
         let reference = Ssimulacra2Reference::new(&image).unwrap();
         for mode in ["prep", "score", "maps", "one-shot", "one-shot-maps"] {
             assert_conformance(pulse::check_checkpoints(

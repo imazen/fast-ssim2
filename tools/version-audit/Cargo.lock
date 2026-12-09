@@ -307,7 +307,7 @@ dependencies = [
  "magetypes",
  "num-traits",
  "thiserror 2.0.21",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -322,21 +322,22 @@ dependencies = [
  "magetypes",
  "num-traits",
  "thiserror 2.0.21",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
 name = "fast-ssim2"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "archmage",
  "bytemuck",
  "enough",
+ "how-far",
  "linear-srgb",
  "magetypes",
  "num-traits",
  "thiserror 2.0.21",
- "zenpixels",
+ "zenpixels 0.6.0",
 ]
 
 [[package]]
@@ -376,6 +377,15 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
+
+[[package]]
+name = "how-far"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "090dfeab9752b8574ff7b6fcfc96af46f4e4fc5b2cd0a3462e6d419b076eb7d1"
+dependencies = [
+ "enough",
+]
 
 [[package]]
 name = "hybrid-array"
@@ -727,15 +737,16 @@ name = "ssim2-version-audit"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "fast-ssim2 0.10.0",
  "fast-ssim2 0.7.1",
  "fast-ssim2 0.8.2",
  "fast-ssim2 0.9.0 (git+https://github.com/imazen/fast-ssim2?rev=25ec2fea8644a2231b64f28c04189ccaf381acd4)",
  "fast-ssim2 0.9.0 (git+https://github.com/imazen/fast-ssim2?rev=d1b74ed7d1798ff1cc4d47294d84b6d33837a0a3)",
- "fast-ssim2 0.9.1",
  "imgref",
  "sha2",
  "zenbench",
- "zenpixels",
+ "zenpixels 0.2.16",
+ "zenpixels 0.6.0",
 ]
 
 [[package]]
@@ -1275,6 +1286,16 @@ name = "zenpixels"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5851fd39b312749a3c367a0cd3522bd95d43276cfa613e9c18df748447cef3a8"
+dependencies = [
+ "bytemuck",
+ "whereat",
+]
+
+[[package]]
+name = "zenpixels"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f655a3e7017a7ea205a3cf821c94273d81b5297b41c7ebfb7541e29aa800f6e"
 dependencies = [
  "bytemuck",
  "whereat",

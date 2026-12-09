@@ -30,10 +30,10 @@
 ## items (129 lines)
 
 pub mod fast_ssim2
-pub use PixelBuffer
-pub use PixelDescriptor
-pub use PixelSlice
-pub use TransferFunction
+pub use PixelBuf
+pub use PixelFormat
+pub use PixelView
+pub use Transfer
 pub mod incremental
 pub struct incremental::Checkpoint
 pub struct incremental::EvalScratch
@@ -119,13 +119,13 @@ pub Ssimulacra2Maps::score: f64
 pub Ssimulacra2Maps::width: usize
 pub fn Ssimulacra2Maps::diffmap(&self) -> alloc::vec::Vec<f32>
 pub struct Ssimulacra2Reference
-pub fn Ssimulacra2Reference::compare(&self, &zenpixels::buffer::PixelSlice<'_>) -> core::result::Result<f64, Ssimulacra2Error>
-pub fn Ssimulacra2Reference::compare_with_config(&self, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
-pub fn Ssimulacra2Reference::compare_with_maps(&self, &zenpixels::buffer::PixelSlice<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
-pub fn Ssimulacra2Reference::compare_with_maps_with_config(&self, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare(&self, &zenpixels::pixel::view::PixelView<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_with_config(&self, &zenpixels::pixel::view::PixelView<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_with_maps(&self, &zenpixels::pixel::view::PixelView<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::compare_with_maps_with_config(&self, &zenpixels::pixel::view::PixelView<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
 pub fn Ssimulacra2Reference::height(&self) -> usize
-pub fn Ssimulacra2Reference::new(&zenpixels::buffer::PixelSlice<'_>) -> core::result::Result<Self, Ssimulacra2Error>
-pub fn Ssimulacra2Reference::new_with_config(&zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Self, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::new(&zenpixels::pixel::view::PixelView<'_>) -> core::result::Result<Self, Ssimulacra2Error>
+pub fn Ssimulacra2Reference::new_with_config(&zenpixels::pixel::view::PixelView<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Self, Ssimulacra2Error>
 pub fn Ssimulacra2Reference::num_scales(&self) -> usize
 pub fn Ssimulacra2Reference::width(&self) -> usize
 pub fn Ssimulacra2Reference::compare_linear_planes(&self, LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
@@ -154,10 +154,10 @@ pub const HALO_ROWS_DEFAULT: usize
 pub const MAX_IMAGE_PIXELS: usize
 pub const MIN_STRIP_HEIGHT: usize
 pub const VERSION: &str
-pub fn compute_ssimulacra2(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>) -> core::result::Result<f64, Ssimulacra2Error>
-pub fn compute_ssimulacra2_maps(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
-pub fn compute_ssimulacra2_maps_with_config(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
-pub fn compute_ssimulacra2_with_config(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn compute_ssimulacra2(&zenpixels::pixel::view::PixelView<'_>, &zenpixels::pixel::view::PixelView<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn compute_ssimulacra2_maps(&zenpixels::pixel::view::PixelView<'_>, &zenpixels::pixel::view::PixelView<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
+pub fn compute_ssimulacra2_maps_with_config(&zenpixels::pixel::view::PixelView<'_>, &zenpixels::pixel::view::PixelView<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
+pub fn compute_ssimulacra2_with_config(&zenpixels::pixel::view::PixelView<'_>, &zenpixels::pixel::view::PixelView<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
 
 ## trait impls (16 types)
 

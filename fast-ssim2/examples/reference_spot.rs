@@ -2,8 +2,8 @@
 //! `SSIM2_SPOT_METADATA=icc|cicp|icc+cicp` controls PNG color signaling;
 //! `SSIM2_SPOT_FORMATS` selects comma-separated format names.
 use fast_ssim2::{
-    PixelDescriptor, PixelSlice, Ssimulacra2Config, Ssimulacra2Reference, StripConfig,
-    TransferFunction, compute_ssimulacra2, compute_ssimulacra2_with_config,
+    PixelFormat, PixelView, Ssimulacra2Config, Ssimulacra2Reference, StripConfig, Transfer,
+    compute_ssimulacra2, compute_ssimulacra2_with_config,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,7 +14,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
 };
-use zenpixels::ColorPrimaries;
+use zenpixels::Primaries;
 
 #[derive(Clone, Copy)]
 struct Format {
@@ -28,28 +28,30 @@ struct Format {
 }
 
 impl Format {
-    fn descriptor(self) -> PixelDescriptor {
+    fn descriptor(self) -> PixelFormat {
         let base = match (self.gray, self.alpha, self.depth, self.floats) {
-            (true, false, _, false) => PixelDescriptor::GRAY16_SRGB,
-            (false, false, 8, false) => PixelDescriptor::RGB8_SRGB,
-            (false, true, 8, false) => PixelDescriptor::RGBA8_SRGB,
-            (false, false, 16, false) => PixelDescriptor::RGB16_SRGB,
-            (false, true, 16, false) => PixelDescriptor::RGBA16_SRGB,
-            (false, false, _, true) => PixelDescriptor::RGBF32_LINEAR,
+            (true, false, _, false) => PixelFormat::GRAY16_SRGB,
+            (false, false, 8, false) => PixelFormat::RGB8_SRGB,
+            (false, true, 8, false) => PixelFormat::RGBA8_SRGB,
+            (false, false, 16, false) => PixelFormat::RGB16_SRGB,
+            (false, true, 16, false) => PixelFormat::RGBA16_SRGB,
+            (false, false, _, true) => PixelFormat::RGBF32_LINEAR,
             _ => panic!("unsupported spot format"),
         };
         base.with_transfer(match self.transfer {
-            8 => TransferFunction::Linear,
-            13 => TransferFunction::Srgb,
-            16 => TransferFunction::Pq,
-            18 => TransferFunction::Hlg,
+            8 => Transfer::Linear,
+            13 => Transfer::Srgb,
+            16 => Transfer::Pq,
+            18 => Transfer::Hlg(zenpixels::HlgMode::Scene),
             _ => panic!("transfer"),
         })
+        .unwrap()
         .with_primaries(match self.primaries {
-            1 => ColorPrimaries::Bt709,
-            9 => ColorPrimaries::Bt2020,
+            1 => Primaries::Bt709,
+            9 => Primaries::Bt2020,
             _ => panic!("primaries"),
         })
+        .unwrap()
     }
 }
 
@@ -348,12 +350,12 @@ fn main() {
             });
             let descriptor = format.descriptor();
             let images = bytes.each_ref().map(|b| {
-                PixelSlice::new(
+                PixelView::new(
                     b,
                     width as u32,
                     height as u32,
-                    width * descriptor.format.bytes_per_pixel(),
-                    descriptor,
+                    width * descriptor.bytes_per_pixel(),
+                    &descriptor,
                 )
                 .unwrap()
             });

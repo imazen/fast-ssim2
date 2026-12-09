@@ -14,7 +14,8 @@ v082 = { package = "fast-ssim2", version = "=0.8.2", features = ["imgref"] }
 v071 = { package = "fast-ssim2", version = "=0.7.1", features = ["imgref"] }
 imgref = "1.12.3"
 bytemuck = "1.25.2"
-zenpixels = { version = "0.2.16", default-features = false }
+zenpixels = { version = "0.6.0", default-features = false }
+legacy_pixels = { package = "zenpixels", version = "0.2.16", default-features = false }
 zenbench = "0.1.12"
 sha2 = "0.11.0"
 

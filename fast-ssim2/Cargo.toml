@@ -1,6 +1,6 @@
 [package]
 name = "fast-ssim2"
-version = "0.9.2"
+version = "0.10.0"
 edition = "2024"
 description = "Fast SSIMULACRA2 image quality metric with SIMD acceleration"
 repository = "https://github.com/imazen/fast-ssim2"
@@ -43,7 +43,7 @@ thiserror = "2.0.21"
 linear-srgb = { version = "0.6.12", default-features = false, features = ["transfer"] }
 bytemuck = { version = "1.25.2", default-features = false }
 zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
-zenpixels = { version = ">=0.2.16, <0.4.0", default-features = false }
+zenpixels = { version = "0.6.0", default-features = false }
 
 [dev-dependencies]
 imgref = "1.12.0"
@@ -61,6 +61,8 @@ zenpsy-testkit = "0.1.0"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zenbench = { version = "0.1.12", features = ["criterion-compat"] }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "8f703a6eeaad080045aa4c1b3713a25df2e15529" }
+# The pinned JPEG oracle predates the zencodec 0.2 API change.
+zencodec = "=0.1.26"
 enough = "0.4.5"
 iai-callgrind = "0.16.1"
 # `testable_dispatch` lets benches/tier_isolation.rs disable the baseline SIMD

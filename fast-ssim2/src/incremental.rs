@@ -3568,7 +3568,7 @@ fn scratch_needs_xyb(rs: &RefScale) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PixelDescriptor, PixelSlice, compute_ssimulacra2};
+    use crate::{PixelFormat, PixelView, compute_ssimulacra2};
 
     fn make_linear_image(w: usize, h: usize, seed: u32) -> [Vec<f32>; 3] {
         core::array::from_fn(|c| {
@@ -3609,20 +3609,20 @@ mod tests {
             }
             let ref_bytes = to_packed_f32(&src, w, h);
             let dst_bytes = to_packed_f32(&dst, w, h);
-            let s_ref = PixelSlice::new(
+            let s_ref = PixelView::new(
                 &ref_bytes,
                 w as u32,
                 h as u32,
                 w * 12,
-                PixelDescriptor::RGBF32_LINEAR,
+                PixelFormat::RGBF32_LINEAR,
             )
             .unwrap();
-            let s_dst = PixelSlice::new(
+            let s_dst = PixelView::new(
                 &dst_bytes,
                 w as u32,
                 h as u32,
                 w * 12,
-                PixelDescriptor::RGBF32_LINEAR,
+                PixelFormat::RGBF32_LINEAR,
             )
             .unwrap();
             let official = compute_ssimulacra2(&s_ref, &s_dst).unwrap();

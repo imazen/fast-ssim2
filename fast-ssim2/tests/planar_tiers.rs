@@ -1,7 +1,7 @@
 //! Process-local tier toggling lives in its own integration-test executable.
 use fast_ssim2::{
-    LinearRgbPlanes, PixelDescriptor, PixelSlice, SimdImpl, Ssimulacra2Config,
-    Ssimulacra2Reference, Ssimulacra2Scratch,
+    LinearRgbPlanes, PixelFormat, PixelView, SimdImpl, Ssimulacra2Config, Ssimulacra2Reference,
+    Ssimulacra2Scratch,
 };
 
 #[test]
@@ -36,12 +36,12 @@ fn planar_parity_and_edge_regions_on_every_compiled_available_tier() {
                 [w + 1, w + 2, w + 3],
             )
             .unwrap();
-            let packed_view = PixelSlice::new(
+            let packed_view = PixelView::new(
                 bytemuck::cast_slice(&packed),
                 w as u32,
                 h as u32,
                 (w + 5) * 12,
-                PixelDescriptor::RGBF32_LINEAR,
+                PixelFormat::RGBF32_LINEAR,
             )
             .unwrap();
             let reference = Ssimulacra2Reference::new_linear_planes(input).unwrap();
@@ -66,12 +66,12 @@ fn planar_parity_and_edge_regions_on_every_compiled_available_tier() {
             .unwrap();
             let expected = packed_reference
                 .compare(
-                    &PixelSlice::new(
+                    &PixelView::new(
                         bytemuck::cast_slice(&packed),
                         w as u32,
                         h as u32,
                         (w + 5) * 12,
-                        PixelDescriptor::RGBF32_LINEAR,
+                        PixelFormat::RGBF32_LINEAR,
                     )
                     .unwrap(),
                 )
@@ -87,9 +87,11 @@ fn planar_parity_and_edge_regions_on_every_compiled_available_tier() {
                     .map(|p| rgb::Rgb::new(p[0], p[1], p[2]))
                     .collect();
                 let img = imgref::Img::new_stride(rgb.as_slice(), w, h, w + 5);
-                let typed: zenpixels::PixelSlice<'_, rgb::Rgb<f32>> = img.into();
+                let view =
+                    zenpixels::PixelView::from_imgref(img, zenpixels::ColorSpace::LINEAR_SRGB)
+                        .unwrap();
                 assert_eq!(
-                    reference.compare(&typed.into()).unwrap().to_bits(),
+                    reference.compare(&view).unwrap().to_bits(),
                     actual.to_bits()
                 );
             }

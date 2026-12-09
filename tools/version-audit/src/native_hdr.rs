@@ -1,5 +1,5 @@
 //! In-memory, interleaved native-HDR regression audit. No decoding is timed.
-use current::{PixelDescriptor, PixelSlice, TransferFunction};
+use current::{PixelFormat, PixelView, Transfer};
 use std::{sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug)]
@@ -17,19 +17,23 @@ impl Kind {
         matches!(self, Self::Pq | Self::Hlg | Self::HlgGray)
     }
 
-    fn descriptor(self) -> PixelDescriptor {
+    fn descriptor(self) -> PixelFormat {
         match self {
-            Self::Rgb8 => PixelDescriptor::RGB8_SRGB,
-            Self::Rgba8 => PixelDescriptor::RGBA8_SRGB,
-            Self::Linear => PixelDescriptor::RGBF32_LINEAR,
-            Self::Pq | Self::Hlg => PixelDescriptor::RGB16_SRGB
-                .with_primaries(zenpixels::ColorPrimaries::Bt2020)
+            Self::Rgb8 => PixelFormat::RGB8_SRGB,
+            Self::Rgba8 => PixelFormat::RGBA8_SRGB,
+            Self::Linear => PixelFormat::RGBF32_LINEAR,
+            Self::Pq | Self::Hlg => PixelFormat::RGB16_SRGB
+                .with_primaries(zenpixels::Primaries::Bt2020)
+                .unwrap()
                 .with_transfer(if matches!(self, Self::Pq) {
-                    TransferFunction::Pq
+                    Transfer::Pq
                 } else {
-                    TransferFunction::Hlg
-                }),
-            Self::HlgGray => PixelDescriptor::GRAY16_SRGB.with_transfer(TransferFunction::Hlg),
+                    Transfer::Hlg(zenpixels::HlgMode::Scene)
+                })
+                .unwrap(),
+            Self::HlgGray => PixelFormat::GRAY16_SRGB
+                .with_transfer(Transfer::Hlg(zenpixels::HlgMode::Scene))
+                .unwrap(),
         }
     }
 }
@@ -93,25 +97,50 @@ impl Pair {
         }
     }
 
-    fn image<'a>(&self, bytes: &'a [u8]) -> PixelSlice<'a> {
+    fn image<'a>(&self, bytes: &'a [u8]) -> PixelView<'a> {
         let descriptor = self.kind.descriptor();
+        PixelView::new(
+            bytes,
+            self.width,
+            self.height,
+            self.width as usize * descriptor.bytes_per_pixel(),
+            descriptor,
+        )
+        .unwrap()
+    }
+
+    fn legacy_image<'a>(&self, bytes: &'a [u8]) -> pre_hdr::PixelSlice<'a> {
+        use pre_hdr::{PixelDescriptor, PixelSlice, TransferFunction};
+        let format = match self.kind {
+            Kind::Rgb8 => PixelDescriptor::RGB8_SRGB,
+            Kind::Rgba8 => PixelDescriptor::RGBA8_SRGB,
+            Kind::Linear => PixelDescriptor::RGBF32_LINEAR,
+            Kind::Pq | Kind::Hlg => PixelDescriptor::RGB16_SRGB
+                .with_primaries(legacy_pixels::ColorPrimaries::Bt2020)
+                .with_transfer(if matches!(self.kind, Kind::Pq) {
+                    TransferFunction::Pq
+                } else {
+                    TransferFunction::Hlg
+                }),
+            Kind::HlgGray => PixelDescriptor::GRAY16_SRGB.with_transfer(TransferFunction::Hlg),
+        };
         PixelSlice::new(
             bytes,
             self.width,
             self.height,
-            self.width as usize * descriptor.format.bytes_per_pixel(),
-            descriptor,
+            self.width as usize * format.bytes_per_pixel(),
+            format,
         )
         .unwrap()
     }
 }
 
 macro_rules! score {
-    ($module:ident, $pair:expr) => {{
+    ($module:ident, $pair:expr, $image:ident) => {{
         let pair = $pair;
         $module::compute_ssimulacra2_with_config(
-            &pair.image(&pair.source),
-            &pair.image(&pair.distorted),
+            &pair.$image(&pair.source),
+            &pair.$image(&pair.distorted),
             &$module::Ssimulacra2Config::simd(),
         )
         .unwrap()
@@ -129,7 +158,7 @@ pub(super) fn run() {
         };
         let pair = Pair::new(1920, 1080, kind);
         for _ in 0..32 {
-            std::hint::black_box(score!(current, std::hint::black_box(&pair)));
+            std::hint::black_box(score!(current, std::hint::black_box(&pair), image));
         }
         return;
     }
@@ -153,11 +182,11 @@ pub(super) fn run() {
             ] {
                 let pair = Arc::new(Pair::new(w, h, kind));
                 let before = if kind.native() {
-                    score!(initial_hdr, &pair)
+                    score!(initial_hdr, &pair, legacy_image)
                 } else {
-                    score!(pre_hdr, &pair)
+                    score!(pre_hdr, &pair, legacy_image)
                 };
-                let after = score!(current, &pair);
+                let after = score!(current, &pair, image);
                 // Changed SSIM rounding can change score bits; timing must
                 // still compare the same input and a successful nonidentity score.
                 assert!(before.is_finite() && after.is_finite());
@@ -178,12 +207,16 @@ pub(super) fn run() {
                     g.config().max_wall_time = Duration::from_secs(120);
                     let old = Arc::clone(&pair);
                     if kind.native() {
-                        g.bench(label, move |b| b.iter(|| score!(initial_hdr, &old)));
+                        g.bench(label, move |b| {
+                            b.iter(|| score!(initial_hdr, &old, legacy_image))
+                        });
                     } else {
-                        g.bench(label, move |b| b.iter(|| score!(pre_hdr, &old)));
+                        g.bench(label, move |b| {
+                            b.iter(|| score!(pre_hdr, &old, legacy_image))
+                        });
                     }
                     let new = Arc::clone(&pair);
-                    g.bench("current", move |b| b.iter(|| score!(current, &new)));
+                    g.bench("current", move |b| b.iter(|| score!(current, &new, image)));
                 });
                 if w == 1920 && matches!(kind, Kind::Rgb8 | Kind::Hlg) {
                     suite.compare(format!("cached_{kind:?}_{w}x{h}"), |g| {
@@ -195,7 +228,7 @@ pub(super) fn run() {
                             g.baseline("initial_hdr");
                             let old = Arc::clone(&pair);
                             let reference = initial_hdr::Ssimulacra2Reference::new_with_config(
-                                &old.image(&old.source),
+                                &old.legacy_image(&old.source),
                                 &initial_hdr::Ssimulacra2Config::simd(),
                             )
                             .unwrap();
@@ -203,7 +236,7 @@ pub(super) fn run() {
                                 b.iter(|| {
                                     reference
                                         .compare_with_config(
-                                            &old.image(&old.distorted),
+                                            &old.legacy_image(&old.distorted),
                                             &initial_hdr::Ssimulacra2Config::simd(),
                                         )
                                         .unwrap()
@@ -213,7 +246,7 @@ pub(super) fn run() {
                             g.baseline("pre_hdr");
                             let old = Arc::clone(&pair);
                             let reference = pre_hdr::Ssimulacra2Reference::new_with_config(
-                                &old.image(&old.source),
+                                &old.legacy_image(&old.source),
                                 &pre_hdr::Ssimulacra2Config::simd(),
                             )
                             .unwrap();
@@ -221,7 +254,7 @@ pub(super) fn run() {
                                 b.iter(|| {
                                     reference
                                         .compare_with_config(
-                                            &old.image(&old.distorted),
+                                            &old.legacy_image(&old.distorted),
                                             &pre_hdr::Ssimulacra2Config::simd(),
                                         )
                                         .unwrap()

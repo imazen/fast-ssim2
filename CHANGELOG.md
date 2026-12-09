@@ -8,7 +8,10 @@
 - Incremental SSIMULACRA2 for linear RGB frames, with read-only region probes and reusable workspace.
 - The `zenpsy` feature accepts Zenpixels 0.6 views and exposes ZenPsyAPI scoring, prepared references, difference maps, and patch sessions.
 
-### QUEUED BREAKING CHANGES
+### Breaking in 0.10.0
+
+- The scoring APIs use Zenpixels 0.6. Replace `PixelSlice`, `PixelBuffer`, and `PixelDescriptor` with `PixelView`, `PixelBuf`, and `PixelFormat`. Borrow owned pixels with `as_view()` or wrap typed images with `PixelView::from_imgref` and an explicit color space.
+- Attach an HDR luminance anchor to the `PixelFormat` with `with_diffuse_white`. Native HLG scoring accepts scene-referred HLG.
 
 ### Changed
 - Upgrade `archmage` and `magetypes` to `0.9.33` (including `compare_tool` and `tools/` lockfiles).
