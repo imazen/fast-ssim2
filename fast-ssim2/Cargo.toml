@@ -1,6 +1,6 @@
 [package]
 name = "fast-ssim2"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 description = "Fast SSIMULACRA2 image quality metric with SIMD acceleration"
 repository = "https://github.com/imazen/fast-ssim2"
@@ -9,6 +9,10 @@ documentation = "https://docs.rs/fast-ssim2"
 readme = "README.md"
 exclude = [
     "test_data",
+    "tests/",
+    "examples/",
+    "benches/",
+    "docs/",
     "CLAUDE.md",
     "CONTEXT-HANDOFF.md",
     "FEEDBACK.md",
@@ -31,15 +35,19 @@ rust-version = "1.89.0"
 [dependencies]
 archmage = { version = "0.9.33", features = ["macros"] }
 enough = "0.4.5"
+how-far = { version = "0.1.0", default-features = false }
 magetypes = { version = "0.9.33" }
 num-traits = "0.2.19"
 rayon = { version = "1.12.0", optional = true }
 thiserror = "2.0.21"
 linear-srgb = { version = "0.6.12", default-features = false, features = ["transfer"] }
 bytemuck = { version = "1.25.2", default-features = false }
+zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 zenpixels = { version = ">=0.2.16, <0.4.0", default-features = false }
 
 [dev-dependencies]
+imgref = "1.12.0"
+rgb = "0.8.53"
 almost-enough = "0.4.5"
 image = "0.25.10"
 rand = "0.10.2"
@@ -47,6 +55,8 @@ chrono = "0.4.45"
 png = "0.18.1"
 which = "8.0.6"
 sha2 = "0.11.0"
+allocation-counter = "0.8.1"
+zenpsy-testkit = "0.1.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zenbench = { version = "0.1.12", features = ["criterion-compat"] }
@@ -59,7 +69,7 @@ iai-callgrind = "0.16.1"
 archmage = { version = "0.9.33", features = ["std", "macros", "testable_dispatch"] }
 
 [package.metadata.docs.rs]
-features = ["imgref", "rayon", "hdr-pu"]
+features = ["imgref", "rayon", "zenpsy"]
 
 [features]
 default = []
@@ -68,6 +78,8 @@ unstable-internals = []
 imgref = ["zenpixels/imgref"]  # ImgRef/ImgVec → PixelSlice conversions (rgb-crate pixel types)
 rayon = ["dep:rayon"]
 hdr-pu = []  # Deprecated PU21 scoring; native HDR uses the standard APIs.
+## Zenpixels 0.6 frame views and ZenPsyAPI scoring and patch sessions.
+zenpsy = ["dep:zenpsy-api"]
 
 [[example]]
 name = "mem_strip"

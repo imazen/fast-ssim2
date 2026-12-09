@@ -189,7 +189,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Generate coverage
-        run: cargo llvm-cov --features "imgref" -p fast-ssim2 --lcov --output-path lcov.info
+        run: cargo llvm-cov --features "imgref,zenpsy" -p fast-ssim2 --lcov --output-path lcov.info
 
       - name: Upload to Codecov
         uses: codecov/codecov-action@v7

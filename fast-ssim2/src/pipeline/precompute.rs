@@ -70,11 +70,13 @@ fn ref_scales(
     mut w: usize,
     mut h: usize,
     kernel: Kernel,
-    stop: &dyn enough::Stop,
+    pulse: &dyn how_far::Pulse,
     intensity: f32,
 ) -> Result<Vec<RefScale>, Ssimulacra2Error> {
+    let stop: &dyn enough::Stop = pulse;
     let rg = create_recursive_gaussian(1.5);
     let mut out = Vec::with_capacity(NUM_SCALES);
+    let mut pace = how_far::Paced::new(pulse, 1);
     let (mut gw, mut gh) = (w, h);
     for _scale in 0..NUM_SCALES {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
@@ -224,7 +226,9 @@ fn ref_scales(
         gh = h;
         w = nw;
         h = nh;
+        pace.step(1).map_err(Ssimulacra2Error::Cancelled)?;
     }
+    pace.finish().map_err(Ssimulacra2Error::Cancelled)?;
     Ok(out)
 }
 
@@ -234,13 +238,13 @@ impl ReferenceCache {
     /// # Errors
     /// - [`Ssimulacra2Error::InvalidImageSize`] if `width`/`height` < 8.
     pub fn new(source: &EncodedSrgb) -> Result<Self, Ssimulacra2Error> {
-        Self::new_with_options(source, Kernel::Simd, &enough::Unstoppable)
+        Self::new_with_options(source, Kernel::Simd, &how_far::NoPulse)
     }
 
     pub(crate) fn new_with_options(
         source: &EncodedSrgb,
         kernel: Kernel,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
     ) -> Result<Self, Ssimulacra2Error> {
         let (w, h) = (source.width, source.height);
         if w < 8 || h < 8 {
@@ -248,8 +252,8 @@ impl ReferenceCache {
         }
         let stacks = if source.alpha.is_some() {
             vec![
-                ref_scales(linearize(source, 0.1), w, h, kernel, stop, 255.0)?,
-                ref_scales(linearize(source, 0.9), w, h, kernel, stop, 255.0)?,
+                ref_scales(linearize(source, 0.1), w, h, kernel, pulse, 255.0)?,
+                ref_scales(linearize(source, 0.9), w, h, kernel, pulse, 255.0)?,
             ]
         } else {
             vec![ref_scales(
@@ -257,7 +261,7 @@ impl ReferenceCache {
                 w,
                 h,
                 kernel,
-                stop,
+                pulse,
                 255.0,
             )?]
         };
@@ -288,7 +292,7 @@ impl ReferenceCache {
             height,
             has_alpha,
             Kernel::Simd,
-            &enough::Unstoppable,
+            &how_far::NoPulse,
             255.0,
         )
     }
@@ -299,17 +303,24 @@ impl ReferenceCache {
         height: usize,
         has_alpha: bool,
         kernel: Kernel,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         intensity: f32,
     ) -> Result<Self, Ssimulacra2Error> {
         if width < 8 || height < 8 {
             return Err(Ssimulacra2Error::InvalidImageSize);
         }
+        // Fix the outer allocation's capacity instead of allowing in-place
+        // iterator collection to reuse the larger input element allocation.
+        // This makes persistent memory predictable for the adapter estimate.
+        let mut stacks = Vec::new();
+        stacks
+            .try_reserve_exact(lin_sets.len())
+            .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
+        for lin in lin_sets {
+            stacks.push(ref_scales(lin, width, height, kernel, pulse, intensity)?);
+        }
         Ok(Self {
-            stacks: lin_sets
-                .into_iter()
-                .map(|l| ref_scales(l, width, height, kernel, stop, intensity))
-                .collect::<Result<_, _>>()?,
+            stacks,
             width,
             height,
             has_alpha,
@@ -325,10 +336,11 @@ impl ReferenceCache {
         lin2: [Vec<f32>; 3],
         w: usize,
         h: usize,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         kernel: Kernel,
         intensity: f32,
     ) -> Result<f64, Ssimulacra2Error> {
+        let stop: &dyn enough::Stop = pulse;
         if w != self.width || h != self.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
@@ -340,7 +352,7 @@ impl ReferenceCache {
             lin2,
             w,
             h,
-            stop,
+            pulse,
             kernel,
             None,
             intensity,
@@ -356,10 +368,11 @@ impl ReferenceCache {
         lin2: [Vec<f32>; 3],
         w: usize,
         h: usize,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         kernel: Kernel,
         intensity: f32,
     ) -> Result<(f64, Vec<crate::Ssimulacra2ScaleMaps>), Ssimulacra2Error> {
+        let stop: &dyn enough::Stop = pulse;
         if w != self.width || h != self.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
@@ -372,7 +385,7 @@ impl ReferenceCache {
             lin2,
             w,
             h,
-            stop,
+            pulse,
             kernel,
             Some(&mut maps),
             intensity,
@@ -424,14 +437,15 @@ impl ReferenceCache {
         distorted: &EncodedSrgb,
         stop: &dyn enough::Stop,
     ) -> Result<f64, Ssimulacra2Error> {
-        self.compare_stop_kernel(distorted, stop, Kernel::Simd)
+        self.compare_stop_kernel(distorted, &how_far::StopOnly::borrowed(stop), Kernel::Simd)
     }
     pub(crate) fn compare_stop_kernel(
         &self,
         distorted: &EncodedSrgb,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         kernel: Kernel,
     ) -> Result<f64, Ssimulacra2Error> {
+        let stop: &dyn enough::Stop = pulse;
         if distorted.width != self.width || distorted.height != self.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
@@ -457,7 +471,7 @@ impl ReferenceCache {
                     lin2,
                     self.width,
                     self.height,
-                    stop,
+                    pulse,
                     kernel,
                     None,
                     255.0,
@@ -474,9 +488,10 @@ impl ReferenceCache {
     pub(crate) fn compare_maps_kernel(
         &self,
         distorted: &EncodedSrgb,
-        stop: &dyn enough::Stop,
+        pulse: &dyn how_far::Pulse,
         kernel: Kernel,
     ) -> Result<(f64, Vec<crate::Ssimulacra2ScaleMaps>, Option<f32>), Ssimulacra2Error> {
+        let stop: &dyn enough::Stop = pulse;
         if distorted.width != self.width || distorted.height != self.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
@@ -493,7 +508,7 @@ impl ReferenceCache {
                 linearize(distorted, bg),
                 self.width,
                 self.height,
-                stop,
+                pulse,
                 kernel,
                 Some(&mut maps),
                 255.0,
@@ -522,12 +537,14 @@ fn dist_scales(
     mut lin2: [Vec<f32>; 3],
     mut w: usize,
     mut h: usize,
-    stop: &dyn enough::Stop,
+    pulse: &dyn how_far::Pulse,
     kernel: Kernel,
     mut maps: Option<&mut Vec<crate::Ssimulacra2ScaleMaps>>,
     intensity: f32,
 ) -> Result<Vec<ScaleAggregates>, Ssimulacra2Error> {
+    let stop: &dyn enough::Stop = pulse;
     let mut scales = Vec::with_capacity(refstack.len());
+    let mut pace = how_far::Paced::new(pulse, 1);
     for rs in refstack {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
         let (lin2_next, _nw, _nh) = downsample_planes(&lin2, w, h);
@@ -747,7 +764,9 @@ fn dist_scales(
         lin2 = lin2_next;
         w = rs.width.div_ceil(2);
         h = rs.height.div_ceil(2);
+        pace.step(1).map_err(Ssimulacra2Error::Cancelled)?;
     }
+    pace.finish().map_err(Ssimulacra2Error::Cancelled)?;
     Ok(scales)
 }
 
@@ -913,5 +932,377 @@ fn blur_channel(
         rg.fast_gaussian_vertical_1d(w, h, |y, x| tmp[y * w + x], &mut |y, x, value| {
             out[y * w + x] = value
         });
+    }
+}
+
+/// Reusable candidate-only storage for native planar comparisons.
+/// One scratch per worker permits concurrent comparisons on a shared reference.
+#[derive(Default, Debug)]
+pub struct Ssimulacra2Scratch {
+    lin: [Vec<f32>; 3],
+    next: [Vec<f32>; 3],
+    mu: [Vec<f32>; 3],
+    square: [Vec<f32>; 3],
+    cross: [Vec<f32>; 3],
+    product: Vec<f32>,
+    tmp: Vec<f32>,
+}
+
+impl Ssimulacra2Scratch {
+    /// Release all retained candidate buffers.
+    pub fn release(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn resize_buffer(v: &mut Vec<f32>, n: usize) -> Result<(), Ssimulacra2Error> {
+    v.try_reserve(n.saturating_sub(v.len()))
+        .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
+    v.resize(n, 0.0);
+    Ok(())
+}
+
+/// A logical packed-index view into a parent plane, retaining its actual pitch.
+/// No reference samples are copied. Every access is bounded by the region width.
+#[derive(Clone, Copy)]
+struct RegionPlane<'a> {
+    data: &'a [f32],
+    width: usize,
+    stride: usize,
+}
+impl core::ops::Index<usize> for RegionPlane<'_> {
+    type Output = f32;
+    fn index(&self, i: usize) -> &f32 {
+        &self.data[i / self.width * self.stride + i % self.width]
+    }
+}
+
+pub(crate) fn planar_scale_count(mut w: usize, mut h: usize) -> usize {
+    let (mut gw, mut gh) = (w, h);
+    let mut count = 0;
+    while count < NUM_SCALES && gw >= 8 && gh >= 8 {
+        count += 1;
+        (gw, gh) = (w, h);
+        (w, h) = (w.div_ceil(2), h.div_ceil(2));
+    }
+    count
+}
+
+impl ReferenceCache {
+    pub(crate) fn validate_region(
+        &self,
+        (x, y, w, h): (usize, usize, usize, usize),
+    ) -> Result<usize, Ssimulacra2Error> {
+        if w < 8 || h < 8 {
+            return Err(Ssimulacra2Error::InvalidImageSize);
+        }
+        let right = x
+            .checked_add(w)
+            .ok_or(Ssimulacra2Error::InvalidPlanes("region overflow"))?;
+        let bottom = y
+            .checked_add(h)
+            .ok_or(Ssimulacra2Error::InvalidPlanes("region overflow"))?;
+        if right > self.width || bottom > self.height {
+            return Err(Ssimulacra2Error::InvalidPlanes("region outside reference"));
+        }
+        let scales = planar_scale_count(w, h);
+        let align = 1 << (scales - 1);
+        if x % align != 0
+            || y % align != 0
+            || (right != self.width && w % align != 0)
+            || (bottom != self.height && h % align != 0)
+        {
+            return Err(Ssimulacra2Error::InvalidPlanes(
+                "region must align to its active pyramid scales (except parent edges)",
+            ));
+        }
+        Ok(scales)
+    }
+
+    /// Bytes held by the owned cache, including vector capacities and headers.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+            + self.stacks.capacity() * core::mem::size_of::<Vec<RefScale>>()
+            + self
+                .stacks
+                .iter()
+                .map(|stack| {
+                    stack.capacity() * core::mem::size_of::<RefScale>()
+                        + stack
+                            .iter()
+                            .map(|s| {
+                                [&s.xyb1, &s.mu1, &s.sigma1_sq]
+                                    .iter()
+                                    .flat_map(|p| p.iter())
+                                    .map(|p| p.capacity() * 4)
+                                    .sum::<usize>()
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
+    /// Candidate walk borrowing the parent's cached statistics at every scale.
+    /// Candidate blurs use region-local boundaries; parent means/variances retain
+    /// their original context. This intentionally differs from fresh-crop scoring.
+    pub(crate) fn compare_planar_region(
+        &self,
+        rect: (usize, usize, usize, usize),
+        input: crate::LinearRgbPlanes<'_>,
+        scratch: &mut Ssimulacra2Scratch,
+        kernel: Kernel,
+        pulse: &dyn how_far::Pulse,
+        with_maps: bool,
+    ) -> Result<crate::Ssimulacra2Maps, Ssimulacra2Error> {
+        let stop: &dyn enough::Stop = pulse;
+        let count = self.validate_region(rect)?;
+        let mut pace = how_far::Paced::new(pulse, 1);
+        let (x, y, mut w, mut h) = rect;
+        if (input.width(), input.height()) != (w, h) {
+            return Err(Ssimulacra2Error::NonMatchingImageDimensions);
+        }
+        input.validate()?;
+        let rg = create_recursive_gaussian(1.5);
+        for c in 0..3 {
+            resize_buffer(&mut scratch.lin[c], w * h)?;
+            resize_buffer(&mut scratch.next[c], w * h)?;
+            for row in 0..h {
+                scratch.lin[c][row * w..(row + 1) * w].copy_from_slice(input.row(c, row));
+            }
+        }
+        let mut aggregates = std::array::from_fn::<_, NUM_SCALES, _>(|_| ScaleAggregates {
+            avg_ssim: [0.0; 6],
+            avg_edgediff: [0.0; 12],
+        });
+        let mut maps = if with_maps {
+            Vec::with_capacity(count)
+        } else {
+            Vec::new()
+        };
+        for (s, rs) in self.stacks[0][..count].iter().enumerate() {
+            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+            let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
+            for c in 0..3 {
+                resize_buffer(&mut scratch.next[c], nw * nh)?;
+                for oy in 0..nh {
+                    for ox in 0..nw {
+                        let (x0, x1) = (2 * ox, (2 * ox + 1).min(w - 1));
+                        let (y0, y1) = (2 * oy, (2 * oy + 1).min(h - 1));
+                        scratch.next[c][oy * nw + ox] = (scratch.lin[c][y0 * w + x0]
+                            + scratch.lin[c][y0 * w + x1]
+                            + scratch.lin[c][y1 * w + x0]
+                            + scratch.lin[c][y1 * w + x1])
+                            * 0.25;
+                    }
+                }
+            }
+            super::xyb_convert_intensity(
+                &mut scratch.lin,
+                w * h,
+                super::Opts {
+                    kernel,
+                    flavor: super::XybFlavor::CubeRoot,
+                },
+                255.0,
+            );
+            let offset = (y >> s) * rs.width + (x >> s);
+            let ref_xyb = region_planes(&rs.xyb1, offset, w, rs.width);
+            let ref_mu = region_planes(&rs.mu1, offset, w, rs.width);
+            let ref_square = region_planes(&rs.sigma1_sq, offset, w, rs.width);
+            resize_buffer(&mut scratch.product, w * h)?;
+            resize_buffer(&mut scratch.tmp, w * h)?;
+            for c in 0..3 {
+                resize_buffer(&mut scratch.mu[c], w * h)?;
+                resize_buffer(&mut scratch.square[c], w * h)?;
+                resize_buffer(&mut scratch.cross[c], w * h)?;
+                blur_channel(
+                    kernel,
+                    &rg,
+                    &scratch.lin[c],
+                    None,
+                    w,
+                    h,
+                    &mut scratch.mu[c],
+                    &mut scratch.tmp,
+                );
+                for i in 0..w * h {
+                    scratch.product[i] = scratch.lin[c][i] * scratch.lin[c][i];
+                }
+                blur_channel(
+                    kernel,
+                    &rg,
+                    &scratch.product,
+                    None,
+                    w,
+                    h,
+                    &mut scratch.square[c],
+                    &mut scratch.tmp,
+                );
+                for i in 0..w * h {
+                    scratch.product[i] = ref_xyb[c][i] * scratch.lin[c][i];
+                }
+                blur_channel(
+                    kernel,
+                    &rg,
+                    &scratch.product,
+                    None,
+                    w,
+                    h,
+                    &mut scratch.cross[c],
+                    &mut scratch.tmp,
+                );
+            }
+            let (avg_ssim, avg_edgediff) = super::maps::maps_fused_stop(
+                &ref_mu,
+                &scratch.mu,
+                &ref_square,
+                &scratch.square,
+                &scratch.cross,
+                &ref_xyb,
+                &scratch.lin,
+                w,
+                h,
+                stop,
+            )
+            .map_err(Ssimulacra2Error::Cancelled)?;
+            aggregates[s] = ScaleAggregates {
+                avg_ssim,
+                avg_edgediff,
+            };
+            if with_maps {
+                maps.push(
+                    super::maps::scale_maps_stop(
+                        &ref_mu,
+                        &scratch.mu,
+                        &ref_square,
+                        &scratch.square,
+                        &scratch.cross,
+                        &ref_xyb,
+                        &scratch.lin,
+                        w,
+                        h,
+                        stop,
+                    )
+                    .map_err(Ssimulacra2Error::Cancelled)?,
+                );
+            }
+            core::mem::swap(&mut scratch.lin, &mut scratch.next);
+            (w, h) = (nw, nh);
+            pace.step(1).map_err(Ssimulacra2Error::Cancelled)?;
+        }
+        pace.finish().map_err(Ssimulacra2Error::Cancelled)?;
+        Ok(crate::Ssimulacra2Maps {
+            score: final_score(&aggregates[..count]),
+            scales: maps,
+            alpha_background: None,
+            width: rect.2,
+            height: rect.3,
+        })
+    }
+}
+
+fn region_planes(
+    planes: &[Vec<f32>; 3],
+    offset: usize,
+    width: usize,
+    stride: usize,
+) -> [RegionPlane<'_>; 3] {
+    planes.each_ref().map(|p| RegionPlane {
+        data: &p[offset..],
+        width,
+        stride,
+    })
+}
+
+#[cfg(test)]
+mod region_cache_tests {
+    use super::*;
+    use crate::LinearRgbPlanes;
+
+    #[test]
+    fn regions_use_parent_plane_pointers_and_statistics_without_recaching() {
+        let w = 97;
+        let h = 73;
+        let mut source: [Vec<f32>; 3] = std::array::from_fn(|c| {
+            (0..w * h)
+                .map(|i| ((i * 13 + c * 71) % 255) as f32 / 255.0)
+                .collect()
+        });
+        let mut cache = ReferenceCache::new_linear_sets(vec![source.clone()], w, h, false).unwrap();
+        for p in &mut source {
+            p.fill(f32::NAN);
+        }
+        drop(source);
+        let rect = (32, 16, 65, 57);
+        let count = cache.validate_region(rect).unwrap();
+        let pointers: Vec<_> = cache.stacks[0].iter().map(|s| s.mu1[0].as_ptr()).collect();
+        for (s, rs) in cache.stacks[0][..count].iter().enumerate() {
+            let offset = (rect.1 >> s) * rs.width + (rect.0 >> s);
+            for planes in [&rs.xyb1, &rs.mu1, &rs.sigma1_sq] {
+                let views = region_planes(planes, offset, rect.2.div_ceil(1 << s), rs.width);
+                assert_eq!(views[0].data.as_ptr(), planes[0][offset..].as_ptr());
+            }
+        }
+        let candidate =
+            std::array::from_fn::<_, 3, _>(|c| vec![0.25 + c as f32 * 0.1; rect.2 * rect.3]);
+        let planes = LinearRgbPlanes::new(
+            candidate.each_ref().map(Vec::as_slice),
+            rect.2,
+            rect.3,
+            [rect.2; 3],
+        )
+        .unwrap();
+        let mut scratch = Ssimulacra2Scratch::default();
+        let before = cache
+            .compare_planar_region(
+                rect,
+                planes,
+                &mut scratch,
+                Kernel::Simd,
+                &how_far::NoPulse,
+                false,
+            )
+            .unwrap();
+        assert!(
+            before.scales.is_empty(),
+            "score-only must not materialize diagnostic planes"
+        );
+        let buffers = scratch.lin.each_ref().map(|p| (p.as_ptr(), p.capacity()));
+        let other = scratch.next.each_ref().map(|p| (p.as_ptr(), p.capacity()));
+        let after = cache
+            .compare_planar_region(
+                rect,
+                planes,
+                &mut scratch,
+                Kernel::Simd,
+                &how_far::NoPulse,
+                false,
+            )
+            .unwrap();
+        assert_eq!(before.score.to_bits(), after.score.to_bits());
+        for (c, p) in scratch.lin.iter().enumerate() {
+            assert!(
+                [(p.as_ptr(), p.capacity())]
+                    .iter()
+                    .all(|p| *p == buffers[c] || *p == other[c])
+            );
+        }
+        for (s, p) in pointers.iter().enumerate() {
+            assert_eq!(*p, cache.stacks[0][s].mu1[0].as_ptr());
+        }
+        // Alter a parent statistic after warming: subsequent region scores must
+        // read it, rather than hidden fresh-crop or copied reference state.
+        cache.stacks[0][0].mu1[0].fill(0.9);
+        let changed = cache
+            .compare_planar_region(
+                rect,
+                planes,
+                &mut scratch,
+                Kernel::Simd,
+                &how_far::NoPulse,
+                false,
+            )
+            .unwrap();
+        assert_ne!(before.score.to_bits(), changed.score.to_bits());
     }
 }
