@@ -1,5 +1,5 @@
 # fast-ssim2 public API — additions from non-default features
-# features: hdr-pu,imgref,rayon,unstable-internals
+# features: hdr-pu,imgref,rayon,unstable-internals,zenpsy
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,12 +9,38 @@
 
 ## summary
 #
+#   pub modules                                 1
+#   pub types (struct/enum/trait/alias)         3
+#   pub consts/statics                          3
 #   free functions                              2
+#   re-exports                                  1
+#   trait roster entries (type × trait)        15
+#   auto-trait-complete types                   3
 #
 # per-module pub lines:
-#   (root)                            2
+#   (root)                            3
+#   zenpsy                            7
 
-## items (2 lines)
+## items (10 lines)
 
+pub mod zenpsy
+pub use zenpsy::zenpsy_api
+pub struct zenpsy::PreparedSsimulacra2
+pub struct zenpsy::Ssimulacra2
+pub struct zenpsy::Ssimulacra2PatchSession<'a>
+pub const zenpsy::MAP_KEY: &str
+pub const zenpsy::SCORE_KEY: &str
+pub const zenpsy::WEIGHTED_SUM_KEY: &str
 pub fn compute_ssimulacra2_pu(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>) -> core::result::Result<f64, Ssimulacra2Error>
 pub fn compute_ssimulacra2_pu_with_config(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+
+## trait impls (4 types)
+
+zenpsy::PreparedSsimulacra2: Forget, Move, zenpsy_api::metric::WarmReference, zenpsy_api::patch::PreparePatchSession
+zenpsy::Ssimulacra2: Clone, Copy, Debug, Default, Forget, Move, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
+zenpsy::Ssimulacra2PatchSession<'_>: zenpsy_api::patch::PatchSession
+zenpsy::Ssimulacra2PatchSession<'a>: Forget, Move
+
+## auto traits
+
+3 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

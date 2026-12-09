@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+pub mod incremental;
 mod input;
 #[cfg(feature = "unstable-internals")]
 #[doc(hidden)]
@@ -10,6 +11,8 @@ pub mod pipeline;
 mod pipeline;
 mod precompute;
 mod source;
+#[cfg(feature = "zenpsy")]
+pub mod zenpsy;
 
 mod spatial;
 mod strip;

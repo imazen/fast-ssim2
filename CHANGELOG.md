@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+- Incremental SSIMULACRA2 for linear RGB frames, with read-only region probes and reusable workspace.
+- The `zenpsy` feature accepts Zenpixels 0.6 views and exposes ZenPsyAPI scoring, prepared references, difference maps, and patch sessions.
+
 ### QUEUED BREAKING CHANGES
 
 ### Changed

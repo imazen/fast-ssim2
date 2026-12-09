@@ -283,6 +283,17 @@ both PU21 functions also carry Rust deprecation warnings at call sites.
 Existing callers retaining PU21 baselines can explicitly allow `deprecated`
 on those calls during migration. The feature and functions remain available.
 
+## Zenpixels and incremental scoring
+
+Enable `zenpsy` to score Zenpixels 0.6 packed or planar frames using
+`fast_ssim2::zenpsy::Ssimulacra2`. Import `FrameView`, `EvalOpts`, and
+`prepare_reference` from `fast_ssim2::zenpsy::zenpsy_api`. The prepared
+reference supports repeated comparisons, optional difference maps, and
+`prepare_patch_session` for evaluating a replacement rectangle before
+accepting it. Packed inputs use eligible SDR RGB layouts. The planar path
+accepts linear-sRGB F32 RGB. For native HDR, use the standard scoring APIs
+described below.
+
 ## Features and limits
 
 | Feature | Purpose |

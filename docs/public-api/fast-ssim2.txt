@@ -6,33 +6,79 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: fast-ssim2.txt 78 lines (supported surface) | fast-ssim2.features.txt 2 added (features: hdr-pu,imgref,rayon,unstable-internals) | fast-ssim2.internal.txt 119 lines (195 hidden + 0 excluded-feature)
+# files: fast-ssim2.txt 129 lines (supported surface) | fast-ssim2.features.txt 15 added (features: hdr-pu,imgref,rayon,unstable-internals,zenpsy) | fast-ssim2.internal.txt 127 lines (215 hidden + 0 excluded-feature)
 
 ## summary
 #
-#   pub modules                                 1
-#   pub types (struct/enum/trait/alias)         7
-#   pub consts/statics                          4
+#   pub modules                                 2
+#   pub types (struct/enum/trait/alias)        13
+#   pub consts/statics                         10
 #   pub macros                                  1
-#   free functions                              4
-#   inherent methods                           21
-#   struct fields                              17
+#   free functions                              6
+#   inherent methods                           43
+#   struct fields                              25
 #   enum variants                               9
 #   re-exports                                  4
-#   trait roster entries (type × trait)        29
-#   auto-trait-complete types                   6
+#   trait roster entries (type × trait)        66
+#   auto-trait-complete types                  12
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                           68
+#   (root)                           74
+#   incremental                      39
 
-## items (68 lines)
+## items (113 lines)
 
 pub mod fast_ssim2
 pub use PixelBuffer
 pub use PixelDescriptor
 pub use PixelSlice
 pub use TransferFunction
+pub mod incremental
+pub struct incremental::Checkpoint
+pub struct incremental::EvalScratch
+pub fn incremental::EvalScratch::release(&mut self)
+pub struct incremental::IncrementalRef
+pub fn incremental::IncrementalRef::compare(&self, incremental::LinearPlanes<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn incremental::IncrementalRef::compare_with_map(&self, incremental::LinearPlanes<'_>) -> core::result::Result<(f64, alloc::vec::Vec<f32>), Ssimulacra2Error>
+pub fn incremental::IncrementalRef::height(&self) -> usize
+pub fn incremental::IncrementalRef::incremental(&self, incremental::LinearPlanes<'_>) -> core::result::Result<incremental::IncrementalState, Ssimulacra2Error>
+pub fn incremental::IncrementalRef::memory_bytes(&self) -> usize
+pub fn incremental::IncrementalRef::new(incremental::LinearPlanes<'_>) -> core::result::Result<Self, Ssimulacra2Error>
+pub fn incremental::IncrementalRef::width(&self) -> usize
+pub struct incremental::IncrementalState
+pub fn incremental::IncrementalState::apply_patch(&mut self, incremental::Rect, incremental::LinearPlanes<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn incremental::IncrementalState::deficit_slope(&self) -> f64
+pub fn incremental::IncrementalState::eval_patch(&mut self, incremental::Rect, incremental::LinearPlanes<'_>, &mut incremental::EvalScratch) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn incremental::IncrementalState::eval_patch_with_sum(&mut self, incremental::Rect, incremental::LinearPlanes<'_>, &mut incremental::EvalScratch) -> core::result::Result<(f64, f64), Ssimulacra2Error>
+pub fn incremental::IncrementalState::height(&self) -> usize
+pub fn incremental::IncrementalState::linear_planes(&self) -> [&[f32]; 3]
+pub fn incremental::IncrementalState::memory_bytes(&self) -> usize
+pub fn incremental::IncrementalState::rollback(&mut self, &incremental::Checkpoint)
+pub fn incremental::IncrementalState::score(&self) -> f64
+pub fn incremental::IncrementalState::update(&mut self, incremental::LinearPlanes<'_>, incremental::Rect) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn incremental::IncrementalState::update_checkpointed(&mut self, incremental::LinearPlanes<'_>, incremental::Rect, &mut incremental::Checkpoint) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn incremental::IncrementalState::weighted_sum(&self) -> f64
+pub fn incremental::IncrementalState::width(&self) -> usize
+pub struct incremental::LinearPlanes<'a>
+pub incremental::LinearPlanes::height: usize
+pub incremental::LinearPlanes::planes: [&'a [f32]; 3]
+pub incremental::LinearPlanes::stride: usize
+pub incremental::LinearPlanes::width: usize
+pub fn incremental::LinearPlanes<'a>::new([&'a [f32]; 3], usize, usize, usize) -> core::result::Result<Self, Ssimulacra2Error>
+pub struct incremental::Rect
+pub incremental::Rect::x0: usize
+pub incremental::Rect::x1: usize
+pub incremental::Rect::y0: usize
+pub incremental::Rect::y1: usize
+pub const fn incremental::Rect::full(usize, usize) -> Self
+pub const fn incremental::Rect::height(self) -> usize
+pub const fn incremental::Rect::is_empty(self) -> bool
+pub const fn incremental::Rect::new(usize, usize, usize, usize) -> Self
+pub const fn incremental::Rect::width(self) -> usize
+pub const incremental::HALO_RADIUS_PX: usize
+pub fn incremental::deficit_slope_from_weighted_sum(f64) -> f64
+pub fn incremental::score_from_weighted_sum(f64) -> f64
 pub macro cube_root_and_add_x8!
 pub enum SimdImpl
 pub SimdImpl::Scalar
@@ -97,18 +143,24 @@ pub fn compute_ssimulacra2_maps(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::
 pub fn compute_ssimulacra2_maps_with_config(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
 pub fn compute_ssimulacra2_with_config(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
 
-## trait impls (8 types)
+## trait impls (14 types)
 
-SimdImpl: Clone, Copy, Debug, Default, Eq, PartialEq
+SimdImpl: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
 Ssimulacra2Config<'_>: Debug
-Ssimulacra2Config<'a>: Clone, Copy, Default
-Ssimulacra2Error: Clone, Copy, Debug, Display, Eq, Error, PartialEq
-Ssimulacra2Maps: Clone, Debug
-Ssimulacra2Reference: Clone, Debug
-Ssimulacra2ScaleMaps: Clone, Debug
-StripConfig: Clone, Copy, Debug, Default, Eq, PartialEq
+Ssimulacra2Config<'a>: Clone, Copy, Default, Forget, Move
+Ssimulacra2Error: Clone, Copy, Debug, Display, Eq, Error, Forget, Move, PartialEq
+Ssimulacra2Maps: Clone, Debug, Forget, Move
+Ssimulacra2Reference: Clone, Debug, Forget, Move
+Ssimulacra2ScaleMaps: Clone, Debug, Forget, Move
+StripConfig: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+incremental::Checkpoint: Default, Forget, Move
+incremental::EvalScratch: Default, Forget, Move
+incremental::IncrementalRef: Clone, Forget, Move
+incremental::IncrementalState: Forget, Move
+incremental::LinearPlanes<'a>: Clone, Copy, Debug, Forget, Move
+incremental::Rect: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
 
 ## auto traits
 
-6 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+12 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 Ssimulacra2Config<'a>: !RefUnwindSafe !UnwindSafe
