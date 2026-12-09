@@ -16,7 +16,7 @@
 #   inherent methods                           33
 #   struct fields                              14
 #   enum variants                               9
-#   trait roster entries (type × trait)        46
+#   trait roster entries (type × trait)        28
 #   auto-trait-complete types                   9
 #
 # per-module pub lines:
@@ -146,7 +146,7 @@ pub struct pipeline::gauss::RecursiveGaussian
 pub struct pipeline::precompute::ReferenceCache
 pub struct pipeline::score::ScaleAggregates
 
-## trait impls (17 types)
+## trait impls (13 types)
 
 LinearRgbPlanes<'a>: TrivialClone
 SimdImpl: TrivialClone
@@ -155,15 +155,11 @@ Ssimulacra2Error: TrivialClone
 StripConfig: TrivialClone
 incremental::LinearPlanes<'a>: TrivialClone
 incremental::Rect: TrivialClone
-pipeline::EncodedData: Forget, Move
-pipeline::EncodedSrgb: Forget, Move
-pipeline::Kernel: Clone, Copy, Debug, Eq, Forget, Move, PartialEq, TrivialClone
-pipeline::Opts: Clone, Copy, Debug, Forget, Move, TrivialClone
-pipeline::XybFlavor: Clone, Copy, Debug, Eq, Forget, Move, PartialEq, TrivialClone
-pipeline::gauss::RecursiveGaussian: Forget, Move
-pipeline::precompute::ReferenceCache: Clone, Debug, Forget, Move
-pipeline::precompute::Ssimulacra2Scratch: Debug, Default, Forget, Move
-pipeline::score::ScaleAggregates: Forget, Move
+pipeline::Kernel: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
+pipeline::Opts: Clone, Copy, Debug, TrivialClone
+pipeline::XybFlavor: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
+pipeline::precompute::ReferenceCache: Clone, Debug
+pipeline::precompute::Ssimulacra2Scratch: Debug, Default
 zenpsy::Ssimulacra2: TrivialClone
 
 ## auto traits

@@ -16,7 +16,8 @@ use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
     Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapGrid, MapRequest,
     MapView, Metric, MetricError, MetricId, MetricResult, PatchSession, PreparePatchSession,
-    PrepareReference, ReferenceMemory, ResultMetricExt, Score, ScoreSpec, WarmReference, fail,
+    PrepareReference, PrepareRegion, ReferenceMemory, ResultMetricExt, Score, ScoreSpec,
+    WarmReference, fail,
 };
 
 const FAMILY: &str = "ssimulacra2";
@@ -268,6 +269,17 @@ pub struct PreparedSsimulacra2 {
     compare_scratch: CompareScratch,
 }
 
+/// Borrowed parent-cache region evaluator returned by [`PrepareRegion`].
+///
+/// Borrows the parent [`PreparedSsimulacra2`] pyramid with zero persistent
+/// region reference allocation; candidate blurs remain region-local.
+pub struct Ssimulacra2Region<'a> {
+    reference: &'a IncrementalRef,
+    rect: (usize, usize, usize, usize),
+    scratch: [Vec<f32>; 3],
+    compare_scratch: CompareScratch,
+}
+
 /// Stateful full-frame incremental SSIMULACRA2 patch session borrowing a
 /// [`PreparedSsimulacra2`].
 pub struct Ssimulacra2PatchSession<'a> {
@@ -393,6 +405,143 @@ impl WarmReference for PreparedSsimulacra2 {
         let weighted_sum = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
             opts.checkpoint()?;
             native(iref.compare_strided_into(planes, compare_scratch, want_map, opts.pulse()))
+        })?;
+        opts.checkpoint()?;
+        let score = score_from_weighted_sum(weighted_sum);
+        if want_map {
+            let map = MapView::from_f32(
+                &MAP_SPEC,
+                &self.compare_scratch.full_map[..w * h],
+                w as u32,
+                h as u32,
+            )?;
+            let eval = MapEval {
+                score,
+                weighted_sum,
+                map,
+            };
+            consumer(&EvaluationRef::new(&eval))
+        } else {
+            let eval = ScalarEval {
+                score,
+                weighted_sum,
+            };
+            consumer(&EvaluationRef::new(&eval))
+        }
+    }
+}
+
+impl PrepareRegion for PreparedSsimulacra2 {
+    type Region<'a> = Ssimulacra2Region<'a>;
+
+    fn region_memory(&self, width: u32, height: u32) -> Option<ReferenceMemory> {
+        if width < 8
+            || height < 8
+            || width as usize > self.reference.width()
+            || height as usize > self.reference.height()
+        {
+            return None;
+        }
+        let px = u64::from(width).checked_mul(u64::from(height))?;
+        Some(ReferenceMemory::new(0, Some(px.saturating_mul(48))))
+    }
+
+    fn warm_region<'a>(
+        &'a self,
+        region: PixelRect,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Region<'a>> {
+        opts.checkpoint()?;
+        if opts
+            .max_pixels()
+            .is_some_and(|n| u64::from(region.width) * u64::from(region.height) > n)
+        {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let rect = (
+            region.x as usize,
+            region.y as usize,
+            region.width as usize,
+            region.height as usize,
+        );
+        native(self.reference.validate_region(rect))?;
+        helpers::validate_map_request(opts, [MAP_KEY])?;
+        Ok(Ssimulacra2Region {
+            reference: &self.reference,
+            rect,
+            scratch: [Vec::new(), Vec::new(), Vec::new()],
+            compare_scratch: CompareScratch::default(),
+        })
+    }
+}
+
+impl WarmReference for Ssimulacra2Region<'_> {
+    type Output = Assessment;
+
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+
+    fn release_scratch(&mut self) {
+        for v in &mut self.scratch {
+            *v = Vec::new();
+        }
+        self.compare_scratch.release();
+    }
+
+    fn evaluate(
+        &mut self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        opts.checkpoint()?;
+        helpers::validate_map_request(opts, [MAP_KEY])?;
+        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let (_, _, w, h) = self.rect;
+        let iref = self.reference;
+        let rect = self.rect;
+        let compare_scratch = &mut self.compare_scratch;
+        let weighted_sum = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
+            opts.checkpoint()?;
+            native(iref.compare_region_strided_into(
+                rect,
+                planes,
+                compare_scratch,
+                want_map,
+                opts.pulse(),
+            ))
+        })?;
+        opts.checkpoint()?;
+        let map = want_map.then(|| self.compare_scratch.full_map[..w * h].to_vec());
+        build_assessment(
+            score_from_weighted_sum(weighted_sum),
+            weighted_sum,
+            map.map(|m| (m, w, h)),
+        )
+    }
+
+    fn with_evaluation(
+        &mut self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        opts.checkpoint()?;
+        helpers::validate_map_request(opts, [MAP_KEY])?;
+        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let (_, _, w, h) = self.rect;
+        let iref = self.reference;
+        let rect = self.rect;
+        let compare_scratch = &mut self.compare_scratch;
+        let weighted_sum = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
+            opts.checkpoint()?;
+            native(iref.compare_region_strided_into(
+                rect,
+                planes,
+                compare_scratch,
+                want_map,
+                opts.pulse(),
+            ))
         })?;
         opts.checkpoint()?;
         let score = score_from_weighted_sum(weighted_sum);

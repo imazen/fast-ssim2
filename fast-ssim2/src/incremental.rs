@@ -1298,8 +1298,18 @@ impl IncrementalRef {
             for c in 0..3 {
                 stop.check().map_err(Ssimulacra2Error::Cancelled)?;
                 let active = active_maps(c, s, n_scales);
-                let mp = moment_planes(active);
-                if mp == 0 {
+                let mut need_xyb_mu = moment_planes(active) > 0;
+                let mut need_s11 = active[0];
+                for rn in (s + 1)..n_scales {
+                    let ra = active_maps(c, s, rn);
+                    if moment_planes(ra) > 0 {
+                        need_xyb_mu = true;
+                    }
+                    if ra[0] {
+                        need_s11 = true;
+                    }
+                }
+                if !need_xyb_mu {
                     channels[c] = Some(RefChannel {
                         active,
                         xyb1: Vec::new(),
@@ -1311,7 +1321,7 @@ impl IncrementalRef {
                 let xyb1 = core::mem::take(&mut xyb[c]);
                 let mut mu1 = vec![0.0f32; npix];
                 blur9_full_plane(&xyb1, sw, sh, &mut h_buf[..npix], &mut pad, &mut mu1);
-                let s11 = if active[0] {
+                let s11 = if need_s11 {
                     for i in 0..npix {
                         sq_buf[i] = xyb1[i] * xyb1[i];
                     }
@@ -1429,6 +1439,49 @@ impl IncrementalRef {
     /// When `want_map` is true, the `width * height` error map is written to
     /// `scratch.full_map[..width * height]`. When `want_map` is false, map
     /// buffers are never allocated or touched.
+    pub(crate) fn validate_region(
+        &self,
+        (x, y, w, h): (usize, usize, usize, usize),
+    ) -> Result<usize, Ssimulacra2Error> {
+        if w < 8 || h < 8 {
+            return Err(Ssimulacra2Error::InvalidImageSize);
+        }
+        let right = x
+            .checked_add(w)
+            .ok_or(Ssimulacra2Error::NonMatchingImageDimensions)?;
+        let bottom = y
+            .checked_add(h)
+            .ok_or(Ssimulacra2Error::NonMatchingImageDimensions)?;
+        if right > self.inner.width || bottom > self.inner.height {
+            return Err(Ssimulacra2Error::NonMatchingImageDimensions);
+        }
+        let mut n_scales = 0usize;
+        let (mut cur_w, mut cur_h) = (w, h);
+        let (mut gw, mut gh) = (w, h);
+        for s in 0..MAX_SCALES {
+            if s > 0 && (gw < 8 || gh < 8) {
+                break;
+            }
+            n_scales += 1;
+            gw = cur_w;
+            gh = cur_h;
+            cur_w = cur_w.div_ceil(2);
+            cur_h = cur_h.div_ceil(2);
+        }
+        n_scales = n_scales.min(self.inner.scales.len());
+        let align = 1usize << (n_scales - 1);
+        if x % align != 0
+            || y % align != 0
+            || (right != self.inner.width && w % align != 0)
+            || (bottom != self.inner.height && h % align != 0)
+        {
+            return Err(Ssimulacra2Error::InvalidPlanes(
+                "region must align to its active pyramid scales (except parent edges)",
+            ));
+        }
+        Ok(n_scales)
+    }
+
     pub(crate) fn compare_strided_into(
         &self,
         candidate: StridedLinearPlanes<'_>,
@@ -1436,36 +1489,59 @@ impl IncrementalRef {
         want_map: bool,
         stop: &dyn enough::Stop,
     ) -> Result<f64, Ssimulacra2Error> {
+        self.compare_region_strided_into(
+            (0, 0, self.inner.width, self.inner.height),
+            candidate,
+            scratch,
+            want_map,
+            stop,
+        )
+    }
+
+    pub(crate) fn compare_region_strided_into(
+        &self,
+        rect: (usize, usize, usize, usize),
+        candidate: StridedLinearPlanes<'_>,
+        scratch: &mut CompareScratch,
+        want_map: bool,
+        stop: &dyn enough::Stop,
+    ) -> Result<f64, Ssimulacra2Error> {
         if want_map {
-            self.compare_strided_into_impl::<true>(candidate, scratch, stop)
+            self.compare_region_strided_into_impl::<true>(rect, candidate, scratch, stop)
         } else {
-            self.compare_strided_into_impl::<false>(candidate, scratch, stop)
+            self.compare_region_strided_into_impl::<false>(rect, candidate, scratch, stop)
         }
     }
 
-    fn compare_strided_into_impl<const WANT_MAP: bool>(
+    fn compare_region_strided_into_impl<const WANT_MAP: bool>(
         &self,
+        rect: (usize, usize, usize, usize),
         candidate: StridedLinearPlanes<'_>,
         scratch: &mut CompareScratch,
         stop: &dyn enough::Stop,
     ) -> Result<f64, Ssimulacra2Error> {
         let stop = stop.may_stop().then_some(stop);
-        if candidate.width != self.inner.width || candidate.height != self.inner.height {
+        let n_scales = self.validate_region(rect)?;
+        let (rx0, ry0, w0, h0) = rect;
+        if candidate.width != w0 || candidate.height != h0 {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
 
-        let n_scales = self.inner.scales.len();
-        let w0 = self.inner.width;
-        let h0 = self.inner.height;
+        let mut dims = [(0usize, 0usize); MAX_SCALES];
+        let (mut cur_w, mut cur_h) = (w0, h0);
+        for d in &mut dims[..n_scales] {
+            *d = (cur_w, cur_h);
+            cur_w = cur_w.div_ceil(2);
+            cur_h = cur_h.div_ceil(2);
+        }
         let npix0 = w0 * h0;
 
         for c in 0..3 {
             ensure_buf(&mut scratch.xyb[c], npix0)?;
         }
         if n_scales > 1 {
-            let s1 = &self.inner.scales[1];
-            let npix1 = s1.w * s1.h;
+            let npix1 = dims[1].0 * dims[1].1;
             for c in 0..3 {
                 ensure_buf(&mut scratch.lin_next[c], npix1)?;
                 if n_scales > 2 {
@@ -1500,14 +1576,15 @@ impl IncrementalRef {
 
         let mut weighted_sum = 0.0f64;
 
-        for (s, rs) in self.inner.scales.iter().enumerate() {
+        for (s, &(sw, sh)) in dims[..n_scales].iter().enumerate() {
             stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-            let (sw, sh) = (rs.w, rs.h);
+            let rs = &self.inner.scales[s];
+            let sx = rx0 >> s;
+            let sy = ry0 >> s;
             let npix = sw * sh;
 
             if s + 1 < n_scales {
-                let ns = &self.inner.scales[s + 1];
-                let nnpix = ns.w * ns.h;
+                let nnpix = dims[s + 1].0 * dims[s + 1].1;
                 for c in 0..3 {
                     if s == 0 {
                         downsample_plane_strided(
@@ -1611,7 +1688,12 @@ impl IncrementalRef {
             for c in 0..3 {
                 stop.check().map_err(Ssimulacra2Error::Cancelled)?;
                 let rc = &rs.channels[c];
-                let mp = moment_planes(rc.active);
+                let active = if n_scales == self.inner.scales.len() {
+                    rc.active
+                } else {
+                    active_maps(c, s, n_scales)
+                };
+                let mp = moment_planes(active);
                 if mp == 0 {
                     continue;
                 }
@@ -1621,12 +1703,13 @@ impl IncrementalRef {
                         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
                     }
                     let off = y * sw;
+                    let ref_off = (sy + y) * rs.w + sx;
                     pad[RADIUS..RADIUS + sw].copy_from_slice(&xyb2[off..off + sw]);
                     blur9_h_padded(pad, &mut h_mu[off..off + sw]);
                     if mp == 3 {
                         mul_moments(
                             &xyb2[off..off + sw],
-                            &rc.xyb1[off..off + sw],
+                            &rc.xyb1[ref_off..ref_off + sw],
                             tmp_sq,
                             tmp_cr,
                         );
@@ -1645,6 +1728,7 @@ impl IncrementalRef {
                         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
                     }
                     let off = y * sw;
+                    let ref_off = (sy + y) * rs.w + sx;
                     let m_rows: [&[f32]; TAPS] = core::array::from_fn(|k| {
                         let iy = y as isize + k as isize - RADIUS as isize;
                         if iy < 0 || iy >= sh as isize {
@@ -1679,12 +1763,12 @@ impl IncrementalRef {
                     }
                     let d = if WANT_MAP {
                         update_maps_row(
-                            rc.active,
+                            active,
                             false,
-                            &rc.xyb1[off..off + sw],
-                            &rc.mu1[off..off + sw],
-                            if rc.active[0] {
-                                &rc.s11[off..off + sw]
+                            &rc.xyb1[ref_off..ref_off + sw],
+                            &rc.mu1[ref_off..ref_off + sw],
+                            if active[0] {
+                                &rc.s11[ref_off..ref_off + sw]
                             } else {
                                 &[]
                             },
@@ -1692,17 +1776,17 @@ impl IncrementalRef {
                             row_mu2,
                             row_s22,
                             row_s12,
-                            if rc.active[0] {
+                            if active[0] {
                                 &mut map_ssim[off..off + sw]
                             } else {
                                 &mut []
                             },
-                            if rc.active[1] {
+                            if active[1] {
                                 &mut map_art[off..off + sw]
                             } else {
                                 &mut []
                             },
-                            if rc.active[2] {
+                            if active[2] {
                                 &mut map_det[off..off + sw]
                             } else {
                                 &mut []
@@ -1710,11 +1794,11 @@ impl IncrementalRef {
                         )
                     } else {
                         eval_maps_row(
-                            rc.active,
-                            &rc.xyb1[off..off + sw],
-                            &rc.mu1[off..off + sw],
-                            if rc.active[0] {
-                                &rc.s11[off..off + sw]
+                            active,
+                            &rc.xyb1[ref_off..ref_off + sw],
+                            &rc.mu1[ref_off..ref_off + sw],
+                            if active[0] {
+                                &rc.s11[ref_off..ref_off + sw]
                             } else {
                                 &[]
                             },
@@ -1736,7 +1820,7 @@ impl IncrementalRef {
                 let mut w1 = [0.0f64; 3];
                 let mut w4 = [0.0f64; 3];
                 for m in 0..3 {
-                    if rc.active[m] {
+                    if active[m] {
                         let l1 = (sums[m].0 * inv_n).max(0.0);
                         let l4 = (sums[m].1 * inv_n).max(0.0).sqrt().sqrt();
                         weighted_sum += WEIGHT[base + m] * l1 + WEIGHT[base + 3 + m] * l4;
@@ -1749,13 +1833,13 @@ impl IncrementalRef {
                     }
                 }
                 if WANT_MAP {
-                    if rc.active[0] && (w1[0] > 0.0 || w4[0] > 0.0) {
+                    if active[0] && (w1[0] > 0.0 || w4[0] > 0.0) {
                         accumulate_scale_map(scale_acc, map_ssim, w1[0], w4[0]);
                     }
-                    if rc.active[1] && (w1[1] > 0.0 || w4[1] > 0.0) {
+                    if active[1] && (w1[1] > 0.0 || w4[1] > 0.0) {
                         accumulate_scale_map(scale_acc, map_art, w1[1], w4[1]);
                     }
-                    if rc.active[2] && (w1[2] > 0.0 || w4[2] > 0.0) {
+                    if active[2] && (w1[2] > 0.0 || w4[2] > 0.0) {
                         accumulate_scale_map(scale_acc, map_det, w1[2], w4[2]);
                     }
                 }

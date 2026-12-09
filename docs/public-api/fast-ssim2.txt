@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: fast-ssim2.txt 147 lines (supported surface) | fast-ssim2.features.txt 20 added (features: hdr-pu,imgref,rayon,unstable-internals,zenpsy) | fast-ssim2.internal.txt 137 lines (237 hidden + 0 excluded-feature)
+# files: fast-ssim2.txt 146 lines (supported surface) | fast-ssim2.features.txt 21 added (features: hdr-pu,imgref,rayon,unstable-internals,zenpsy) | fast-ssim2.internal.txt 133 lines (219 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -19,7 +19,7 @@
 #   struct fields                              25
 #   enum variants                              11
 #   re-exports                                  4
-#   trait roster entries (type × trait)        75
+#   trait roster entries (type × trait)        45
 #   auto-trait-complete types                  14
 #   auto-trait exceptions                       1
 #
@@ -159,24 +159,23 @@ pub fn compute_ssimulacra2_maps(&zenpixels::pixel::view::PixelView<'_>, &zenpixe
 pub fn compute_ssimulacra2_maps_with_config(&zenpixels::pixel::view::PixelView<'_>, &zenpixels::pixel::view::PixelView<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
 pub fn compute_ssimulacra2_with_config(&zenpixels::pixel::view::PixelView<'_>, &zenpixels::pixel::view::PixelView<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
 
-## trait impls (16 types)
+## trait impls (15 types)
 
-LinearRgbPlanes<'a>: Clone, Copy, Debug, Forget, Move
-SimdImpl: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+LinearRgbPlanes<'a>: Clone, Copy, Debug
+SimdImpl: Clone, Copy, Debug, Default, Eq, PartialEq
 Ssimulacra2Config<'_>: Debug
-Ssimulacra2Config<'a>: Clone, Copy, Default, Forget, Move
-Ssimulacra2Error: Clone, Copy, Debug, Display, Eq, Error, Forget, Move, PartialEq
-Ssimulacra2Maps: Clone, Debug, Forget, Move
-Ssimulacra2Reference: Clone, Debug, Forget, Move
-Ssimulacra2ScaleMaps: Clone, Debug, Forget, Move
-Ssimulacra2Scratch: Debug, Default, Forget, Move
-StripConfig: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-incremental::Checkpoint: Default, Forget, Move
-incremental::EvalScratch: Default, Forget, Move
-incremental::IncrementalRef: Clone, Forget, Move
-incremental::IncrementalState: Forget, Move
-incremental::LinearPlanes<'a>: Clone, Copy, Debug, Forget, Move
-incremental::Rect: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+Ssimulacra2Config<'a>: Clone, Copy, Default
+Ssimulacra2Error: Clone, Copy, Debug, Display, Eq, Error, PartialEq
+Ssimulacra2Maps: Clone, Debug
+Ssimulacra2Reference: Clone, Debug
+Ssimulacra2ScaleMaps: Clone, Debug
+Ssimulacra2Scratch: Debug, Default
+StripConfig: Clone, Copy, Debug, Default, Eq, PartialEq
+incremental::Checkpoint: Default
+incremental::EvalScratch: Default
+incremental::IncrementalRef: Clone
+incremental::LinearPlanes<'a>: Clone, Copy, Debug
+incremental::Rect: Clone, Copy, Debug, Eq, PartialEq
 
 ## auto traits
 

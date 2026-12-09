@@ -10,7 +10,7 @@ use zenpsy_api::{
 };
 use zenpsy_testkit::{
     MetricProfile, assert_conformance, check_metric, check_patch_session, check_prepared,
-    check_prepared_erased,
+    check_prepared_erased, check_regions,
 };
 
 fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
@@ -54,8 +54,12 @@ fn fast_ssim2_passes_full_zenpsy_testkit_and_patch_session_conformance() {
     let mut m = Ssimulacra2;
     assert_conformance(check_metric(&mut m, &profile));
     assert_conformance(check_prepared(&mut m, &profile));
+    assert_conformance(check_regions(&Ssimulacra2, &profile));
     assert_conformance(check_prepared_erased(
-        &Erased::new(Ssimulacra2).enable_sync().enable_patch(),
+        &Erased::new(Ssimulacra2)
+            .enable_sync()
+            .enable_region()
+            .enable_patch(),
         &profile,
     ));
 
@@ -265,5 +269,71 @@ fn fast_ssim2_warm_reference_independent_strides_and_diffmap_allocate_zero() {
         info_map.count_total, 0,
         "steady-state map with_evaluation allocated {} times",
         info_map.count_total
+    );
+}
+
+#[test]
+fn fast_ssim2_prepare_region_borrows_parent_and_enforces_alignment() {
+    let (w, h) = (64u32, 64u32);
+    let n = (w * h) as usize;
+    let mk = |seed: usize| -> [Vec<f32>; 3] {
+        core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.08 + (((i * 41 + c * 67 + seed * 23) % 247) as f32) / 290.0)
+                .collect()
+        })
+    };
+    let r_buf = mk(1);
+    let d_buf = mk(2);
+    let ref_v = mk_frame(&r_buf, w, h);
+    let cand_v = mk_frame(&d_buf, w, h);
+
+    let prepared = prepare_reference(&Ssimulacra2, &ref_v, EvalOpts::new()).unwrap();
+    let full_score = {
+        let mut p = prepare_reference(&Ssimulacra2, &ref_v, EvalOpts::new()).unwrap();
+        p.score(&cand_v, EvalOpts::new())
+            .unwrap()
+            .primary_score()
+            .unwrap()
+            .value
+    };
+    let mut full_reg = prepared
+        .prepare_region(PixelRect::new(0, 0, w, h), EvalOpts::new())
+        .unwrap();
+    let reg_full_score = full_reg
+        .score(&cand_v, EvalOpts::new())
+        .unwrap()
+        .primary_score()
+        .unwrap()
+        .value;
+    assert_eq!(full_score.to_bits(), reg_full_score.to_bits());
+
+    // Aligned sub-region scores with zero steady-state allocations on lending path.
+    let tile = PixelRect::new(16, 16, 16, 16);
+    let crop = cand_v.crop(tile).unwrap();
+    let mut reg = prepared.prepare_region(tile, EvalOpts::new()).unwrap();
+    reg.with_evaluation(&crop, EvalOpts::new().with_map(MAP_KEY), &mut |e| {
+        assert!(e.primary_score().unwrap().value.is_finite());
+        assert!(e.map(MAP_KEY).is_some());
+        Ok(())
+    })
+    .unwrap();
+    let info = allocation_counter::measure(|| {
+        reg.with_evaluation(&crop, EvalOpts::new(), &mut |_| Ok(()))
+            .unwrap();
+        reg.with_evaluation(&crop, EvalOpts::new().with_map(MAP_KEY), &mut |_| Ok(()))
+            .unwrap();
+    });
+    assert_eq!(
+        info.count_total, 0,
+        "region lending allocated {} times",
+        info.count_total
+    );
+
+    // Unaligned non-edge origin must fail cleanly with InvalidInput.
+    let bad = prepared.prepare_region(PixelRect::new(1, 0, 16, 16), EvalOpts::new());
+    assert_eq!(
+        bad.err().unwrap().error().kind(),
+        zenpsy_api::ErrorKind::InvalidInput
     );
 }

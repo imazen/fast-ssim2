@@ -11,7 +11,7 @@
 
 ### Added
 - Incremental SSIMULACRA2 (`fast_ssim2::incremental`) for linear RGB frames, with zero-allocation speculative patch probes (`eval_patch`), checkpoint/rollback, and per-pixel Euler-weighted error maps.
-- Opt-in `zenpsy` feature exposing `fast_ssim2::zenpsy::Ssimulacra2` (`zenpsy-api 0.1`): full-frame scoring, prepared references, opt-in `"diffmap"` spatial error attribution, and stateful patch sessions with zero steady-state allocations on lending paths.
+- Opt-in `zenpsy` feature exposing `fast_ssim2::zenpsy::Ssimulacra2` (`zenpsy-api 0.1`): full-frame scoring, prepared references, opt-in `"diffmap"` spatial error attribution, zero-copy borrowed parent-cache region evaluation (`PrepareRegion` / `Ssimulacra2Region`), and stateful patch sessions (`PreparePatchSession` / `Ssimulacra2PatchSession`) with zero steady-state allocations on lending paths.
 - Independent-stride planar linear-RGB scoring (`LinearRgbPlanes`, `Ssimulacra2Scratch`), parent-cache aligned region comparisons (`compare_region_linear_planes*`), and scoped `how-far` progress (`Ssimulacra2Config::with_pulse`).
 
 ### Performance & Zero-Copy
