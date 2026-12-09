@@ -1,8 +1,10 @@
 # Changelog
 
+[![commits since latest release](https://img.shields.io/github/commits-since/imazen/fast-ssim2/latest?style=flat-square)](https://github.com/imazen/fast-ssim2/releases)
 ## [Unreleased]
 
 ### Added
+- Add independent-stride planar RGB scoring, parent-cache region comparisons, and scoped progress.
 - Incremental SSIMULACRA2 for linear RGB frames, with read-only region probes and reusable workspace.
 - The `zenpsy` feature accepts Zenpixels 0.6 views and exposes ZenPsyAPI scoring, prepared references, difference maps, and patch sessions.
 
@@ -22,6 +24,7 @@
 - `hdr-pu`, `compute_ssimulacra2_pu` and `compute_ssimulacra2_pu_with_config`: native HDR uses the standard APIs without the feature; PU21 remains available with its existing score definition. Local/path builds warn on feature enablement and callers receive Rust deprecation warnings (49c93ea).
 
 ### Added
+- Add independent-stride planar RGB scoring, parent-cache region comparisons, and scoped progress.
 - Native PQ/HLG and linear HDR through the existing comparison, cached-reference and spatial-map APIs, with BT.709/BT.2020/Display P3 conversion and explicit luminance anchors; native HDR frontends require whole-image evaluation (48ceb607).
 - `compute_ssimulacra2_maps` / `compute_ssimulacra2_maps_with_config` with `Ssimulacra2Maps` / `Ssimulacra2ScaleMaps`: the per-scale, per-channel SSIM-error, edge-artifact and detail-lost terms the score pools. Opt-in; the score is bit-identical to the score-only path. Strip evaluation is refused for maps (242497f).
 - `Ssimulacra2Reference::compare_with_maps` / `compare_with_maps_with_config`: the same maps against a cached reference, bit-identical to the cold path (encoded, sub-8, alpha and linear inputs; both kernels). `Ssimulacra2Maps::diffmap`: one full-resolution map whose per-pixel shares decompose the score's weighted L1/L4 aggregates, so its mean is the weighted sum the score transforms (score rebuilt from the mean within 8.3e-8 on four fixtures). `Ssimulacra2Maps` gains `width`/`height` (input size) (242497f).
@@ -79,6 +82,7 @@ remains as a historical development snapshot; it was not published to crates.io.
 **Descriptor gating.** PQ/HLG transfers, narrow signal range, non-BT.709 primaries, and unmapped layouts error with `Ssimulacra2Error::UnsupportedInput` instead of being silently mis-scored — convert via `zenpixels-convert` upstream, or use the PU21 path (`hdr-pu`).
 
 ### Added
+- Add independent-stride planar RGB scoring, parent-cache region comparisons, and scoped progress.
 - `zenpixels` mandatory dep; `PixelSlice`/`PixelBuffer`/`PixelDescriptor`/`TransferFunction` re-exported. (7fc0e6be)
 - `Ssimulacra2Config::{strip, stop}` + `StripConfig`; `Ssimulacra2Config::strips(h)` / `.with_stop(&token)` conveniences. (7fc0e6be)
 - Alpha everywhere: RGBA/BGRA/RGBX/BGRX/GrayA layouts; premultiplied alpha un-multiplied on ingest; straight alpha composited onto the reference's 0.1/0.9 dual backgrounds — including cached (`Ssimulacra2Reference`) and linear-f32 inputs. (7fc0e6be)
@@ -135,6 +139,7 @@ in [the historical record](docs/history/pre-pixelslice-development.md).
 - **Zero-sized inputs are `Err(Ssimulacra2Error::InvalidImageSize)` instead of a panic.** Every `ToLinearRgb` impl now builds through `LinearRgbImage::try_new`; previously a 0-dimension `ImgRef` panicked inside `LinearRgbImage::new`. `InvalidImageSize`'s documentation now covers both this and the sub-8×8 strip case (4e5d42c)
 
 ### Added
+- Add independent-stride planar RGB scoring, parent-cache region comparisons, and scoped progress.
 
 - **`ToLinearRgb` for `yuvxyb::Yuv<T>` and `&yuvxyb::Yuv<T>`** (`T: yuvxyb::Pixel`, i.e. `u8` and `u16` — its only implementors), so planar YUV straight off a decoder is a first-class input to `compute_ssimulacra2`, `Ssimulacra2Reference` and the strip APIs. Unconvertible colour signalling returns `Err(Ssimulacra2Error::LinearRgbConversionFailed)`; verified reachable in yuvxyb 0.5.0 for H.273 MC=3 (`Reserved`) and MC=12 (`ChromaticityDerivedNonConstantLuminance`). `MatrixCoefficients::Unspecified` is *not* one of them — `Yuv::new` rewrites it — and neither is `ICtCp`, which converts fine against BT.709/BT.2020 primaries (4e5d42c, ff514ce)
 - **`ToLinearRgb` for `yuvxyb::Xyb`** — infallible, and the input type the crate's own `test_ssimulacra2` uses (4e5d42c)
@@ -202,6 +207,7 @@ Two further source-compatible-but-visible changes that no lint fires on: `Ssimul
 ## [0.8.2] - 2026-06-10
 
 ### Added
+- Add independent-stride planar RGB scoring, parent-cache region comparisons, and scoped progress.
 - Sub-8px inputs are reflect(mirror)-padded up to the metric's 8px pyramid floor instead of returning `InvalidImageSize`: `compute_ssimulacra2` / `compute_ssimulacra2_with_config` now score images down to 1×1 (identical pairs still score 100) (7d7b5b0)
 - `Ssimulacra2Reference` applies the same sub-8px reflect-padding, so the batch path accepts the same inputs as the one-shot path and produces identical scores; `width()`/`height()` report the caller-supplied (pre-padding) dimensions and mismatched pre-padding dimensions are still rejected. Strip APIs intentionally keep the ≥8×8 requirement (41193b53)
 - Experimental `hdr-pu` feature: `compute_ssimulacra2_pu_nits` scores HDR content using the PU21 (banding_glare) encoding in place of the cube-root opsin nonlinearity; input is absolute-luminance linear RGB in cd/m². Validated on UPIQ HDR (380 pairs, SROCC 0.7044; see imazen/zenmetrics#25) (8dd7554d)
@@ -213,6 +219,7 @@ Two further source-compatible-but-visible changes that no lint fires on: `Ssimul
 ## [0.8.1] - 2026-05-27
 
 ### Added
+- Add independent-stride planar RGB scoring, parent-cache region comparisons, and scoped progress.
 - `compute_ssimulacra2_strip` and `Ssimulacra2Reference::compare_strip` — strip-wise SSIMULACRA2 with bounded peak memory for very large images. Processes the image in horizontal strips (default 32-aligned, halo of 96 rows for IIR Gaussian convergence) and accumulates per-scale SSIM and edge-diff sums across strips. Scores match the full-image path to within ~1e-5 on the 0..100 scale at 1024² and larger; identical-image inputs round-trip to 100 in both modes. Bounds dist-side peak memory to ~`24 * strip_h * width * 4 B` instead of ~`24 * height * width * 4 B`.
 - `Ssimulacra2StripConfig` — configurable halo size and underlying SIMD backend for strip processing. Defaults are tuned for atomic-tolerance parity with the full path.
 - `HALO_ROWS_DEFAULT` (96) and `MIN_STRIP_HEIGHT` (8) public constants for callers that need the strip walker's tuning constants
