@@ -5,15 +5,15 @@
 use enough::Unstoppable;
 use fast_ssim2::pipeline::{self, EncodedData, EncodedSrgb, Kernel};
 use std::fmt::Write as _;
-use zenjpeg::decoder::Decoder;
-use zenjpeg::decoder::PixelFormat;
+use zenjpeg::decoder::{Decoder, IdctMethod, PixelFormat};
 
 fn load_jpeg(path: &str) -> EncodedSrgb {
-    // zenjpeg's default IdctMethod::Libjpeg is byte-exact vs
+    // Explicit IdctMethod::Libjpeg is byte-exact vs
     // libjpeg-turbo/djpeg — matches the reference ssimulacra2 binary's
     // libjpeg decode, unlike image-rs's own IDCT.
     let data = std::fs::read(path).unwrap();
     let r = Decoder::new()
+        .idct_method(IdctMethod::Libjpeg)
         .output_format(PixelFormat::Rgb)
         .decode(&data, Unstoppable)
         .unwrap();

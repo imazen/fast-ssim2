@@ -29,6 +29,7 @@ jobs:
   # ==========================================================================
   fmt:
     name: Format
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -46,6 +47,7 @@ jobs:
   # ==========================================================================
   clippy:
     name: Clippy
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -71,6 +73,7 @@ jobs:
   # ==========================================================================
   test:
     name: Test (${{ matrix.os }})
+    if: github.repository_owner == 'imazen'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -103,6 +106,7 @@ jobs:
   # ==========================================================================
   i686:
     name: Test (i686)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     env:
       CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined
@@ -122,6 +126,7 @@ jobs:
   # ==========================================================================
   wasm:
     name: Test (WASM)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -162,6 +167,7 @@ jobs:
   # ==========================================================================
   msrv:
     name: MSRV (1.89.0)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -179,6 +185,7 @@ jobs:
   # ==========================================================================
   coverage:
     name: Coverage
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

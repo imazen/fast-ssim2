@@ -15,7 +15,7 @@
 
 use enough::Unstoppable;
 use fast_ssim2::pipeline::{self, EncodedData, EncodedSrgb};
-use zenjpeg::decoder::{Decoder, PixelFormat};
+use zenjpeg::decoder::{Decoder, IdctMethod, PixelFormat};
 use zenjpeg::encoder::{ChromaSubsampling, EncoderConfig, PixelLayout};
 
 fn gen_px(w: usize, h: usize, seed: u32) -> Vec<u8> {
@@ -41,6 +41,7 @@ fn encode(px: &[u8], w: u32, h: u32, q: f32) -> Vec<u8> {
 
 fn decode_zenjpeg(j: &[u8]) -> EncodedSrgb {
     let r = Decoder::new()
+        .idct_method(IdctMethod::Libjpeg)
         .output_format(PixelFormat::Rgb)
         .decode(j, Unstoppable)
         .expect("zenjpeg decode");

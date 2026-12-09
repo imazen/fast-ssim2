@@ -111,13 +111,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Interior boundaries are rounded to the pipeline's 32-row alignment.
 A requested height below eight returns `InvalidConfiguration`.
 
-Strip processing reduces the size of intermediate blur and metric buffers.
-**It is not a streaming input API:** input conversion still materializes
-whole-image buffers, and cached comparisons retain the full reference pyramid.
-Total memory therefore still includes terms proportional to image size.
-Strip boundaries and reduction order can change the score slightly; use
-whole-image mode when exact agreement with that mode is required. Increasing
-the halo trades more work for smaller boundary effects.
+Strip processing reduces the size of intermediate blur and metric buffers and
+streams rows directly from the borrowed `PixelView` without materializing a
+whole-image input buffer. Cached strip comparisons still retain the full
+reference pyramid. Strip boundaries and reduction order can change the score
+slightly; use whole-image mode when exact agreement with that mode is required.
+Increasing the halo trades more work for smaller boundary effects.
 
 Parallel strips require `rayon` and explicit
 `StripConfig::with_parallel_strips(true)`. Without the feature this option
@@ -147,7 +146,11 @@ options because construction stores a full reference pyramid. Use
 `compare_with_config` to select strips for subsequent SDR comparisons; native
 HDR rejects strip options. The reference
 owns its data and can be shared across threads; cloning it copies its buffers.
-Comparisons allocate temporary storage; there is no zero-allocation scratch API.
+`Ssimulacra2Reference::compare` allocates temporary buffers per call. For
+reusable candidate storage, use `compare_linear_planes` /
+`compare_region_linear_planes` with `Ssimulacra2Scratch`, or enable `zenpsy`
+for `with_evaluation` and `PatchSession` lending with zero steady-state
+allocations.
 
 ## Spatial maps
 
@@ -315,6 +318,7 @@ on those calls during migration. The feature and functions remain available.
 |---|---|
 | `imgref` | Forward `zenpixels/imgref` conversions |
 | `rayon` | Parallel kernels and opt-in parallel strips |
+| `zenpsy` | Zenpixels 0.6 frame views and ZenPsyAPI scoring, diffmaps, and patch sessions |
 | `hdr-pu` | Deprecated PU21 score variant; native HDR needs no feature |
 | `unstable-internals` | Development tools only; exposes kernels without an API stability guarantee |
 

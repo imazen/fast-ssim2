@@ -65,11 +65,12 @@ fn test_data_path() -> PathBuf {
 fn load_image(filename: &str) -> zenpixels::PixelBuf {
     let path = test_data_path().join(filename);
     let img = if filename.ends_with(".jpg") || filename.ends_with(".jpeg") {
-        // zenjpeg's default IdctMethod::Libjpeg is byte-exact vs
+        // Explicit IdctMethod::Libjpeg is byte-exact vs
         // libjpeg-turbo — matches the C++ reference binary's decode,
         // unlike image-rs's own IDCT (±1-3 levels at high quality).
         let data = std::fs::read(&path).expect("read jpeg");
         let r = zenjpeg::decoder::Decoder::new()
+            .idct_method(zenjpeg::decoder::IdctMethod::Libjpeg)
             .output_format(zenjpeg::decoder::PixelFormat::Rgb)
             .decode(&data, enough::Unstoppable)
             .expect("zenjpeg decode");

@@ -3,23 +3,32 @@
 [![commits since latest release](https://img.shields.io/github/commits-since/imazen/fast-ssim2/latest?style=flat-square)](https://github.com/imazen/fast-ssim2/releases)
 ## [Unreleased]
 
+### QUEUED BREAKING CHANGES
+
+- **0.10.0**: Migrate all public pixel inputs to `zenpixels 0.6`: replace `PixelSlice`, `PixelBuffer`, and `PixelDescriptor` with `PixelView`, `PixelBuf`, and `PixelFormat`. Borrow owned pixels with `as_view()` or wrap typed images with `PixelView::from_imgref` and an explicit color space.
+- **0.10.0**: Attach native HDR luminance anchors to `PixelFormat` with `with_diffuse_white`. Native HLG scoring accepts scene-referred HLG (`HlgMode::Scene`) and rejects display-referred HLG and non-identity orientation.
+- **0.10.0**: Refuse custom CIE primaries (`ColorSpace::RgbCustom`), non-RGB/Gray color spaces, and custom `diffuse_white` on SDR sRGB inputs with `UnsupportedInput` instead of silently assuming BT.709 / default SDR white.
+
 ### Added
-- Add independent-stride planar RGB scoring, parent-cache region comparisons, and scoped progress.
-- Incremental SSIMULACRA2 for linear RGB frames, with read-only region probes and reusable workspace.
-- The `zenpsy` feature accepts Zenpixels 0.6 views and exposes ZenPsyAPI scoring, prepared references, difference maps, and patch sessions.
+- Incremental SSIMULACRA2 (`fast_ssim2::incremental`) for linear RGB frames, with zero-allocation speculative patch probes (`eval_patch`), checkpoint/rollback, and per-pixel Euler-weighted error maps.
+- Opt-in `zenpsy` feature exposing `fast_ssim2::zenpsy::Ssimulacra2` (`zenpsy-api 0.1`): full-frame scoring, prepared references, opt-in `"diffmap"` spatial error attribution, and stateful patch sessions with zero steady-state allocations on lending paths.
+- Independent-stride planar linear-RGB scoring (`LinearRgbPlanes`, `Ssimulacra2Scratch`), parent-cache aligned region comparisons (`compare_region_linear_planes*`), and scoped `how-far` progress (`Ssimulacra2Config::with_pulse`).
 
-### Breaking in 0.10.0
-
-- The scoring APIs use Zenpixels 0.6. Replace `PixelSlice`, `PixelBuffer`, and `PixelDescriptor` with `PixelView`, `PixelBuf`, and `PixelFormat`. Borrow owned pixels with `as_view()` or wrap typed images with `PixelView::from_imgref` and an explicit color space.
-- Attach an HDR luminance anchor to the `PixelFormat` with `with_diffuse_white`. Native HLG scoring accepts scene-referred HLG.
+### Performance & Zero-Copy
+- Linearize directly from `PixelView::row` (packed, strided, and banded views) in a single pass with inline unpremultiplication and sub-8px reflect padding, eliminating intermediate whole-image `EncodedSrgb`, `NativeInput`, alpha, and `reflect_padded` allocations and making strip evaluation stream directly from the caller's view.
+- Reuse internal scratch across `PreparedSsimulacra2::evaluate` and `with_evaluation` (for both score-only and `"diffmap"` requests) and borrow independently strided scale-0 planar inputs zero-copy.
+- Remove a dead 3-plane allocation in non-rayon `dist_scales`, avoid deep-cloning blurred planes out of rayon results in `ref_scales`/`dist_scales`, and skip wasted downsampling on the final pyramid scale.
+- Eliminate full-image buffer copies in `fast-ssim2-cli` image and video paths, gate `yuvxyb` behind the `video` feature, and avoid poisoning mutex locks.
 
 ### Changed
-- Upgrade `archmage` and `magetypes` to `0.9.33` (including `compare_tool` and `tools/` lockfiles).
-- Bump `archmage` / `magetypes` to `0.9.32`, `enough` / `almost-enough` to `0.4.5`, `linear-srgb` to `0.6.12`, `thiserror` to `2.0.21`, and `zenbench` to `0.1.11`, and pin the workspace `zenanalyze` patch to its `zenpixels` `0.2.x`-compatible revision (`6bbcacb1`).
-- Refresh `docs/public-api` snapshots for the current toolchain (no public API changes) and fix `clippy::needless_range_loop` in `examples/photo_parity.rs`.
+- Upgrade `archmage` and `magetypes` to `0.9.33`, `enough` / `almost-enough` to `0.4.5`, `linear-srgb` to `0.6.12`, `thiserror` to `2.0.21`, and `zenbench` to `0.1.12`.
+- Keep development fixtures, tests, examples, benches, and docs out of the published `.crate` archive.
+- Refresh `docs/public-api` snapshots and fix `clippy::needless_range_loop` in `examples/photo_parity.rs`.
 
 ### Fixed
 - Pass `CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined` on the `i686` CI job.
+- Map all `Ssimulacra2Error` variants accurately in `zenpsy` error classification and check cancellation inside incremental full-frame comparisons.
+- Pin the dev-only `zenjpeg` test oracle to its `zencodec 0.1` + `IdctMethod::Libjpeg` commit so CI resolves cleanly alongside `zencodec 0.2`.
 
 ## [0.9.1] - 2026-10-31
 
@@ -27,7 +36,6 @@
 - `hdr-pu`, `compute_ssimulacra2_pu` and `compute_ssimulacra2_pu_with_config`: native HDR uses the standard APIs without the feature; PU21 remains available with its existing score definition. Local/path builds warn on feature enablement and callers receive Rust deprecation warnings (49c93ea).
 
 ### Added
-- Add independent-stride planar RGB scoring, parent-cache region comparisons, and scoped progress.
 - Native PQ/HLG and linear HDR through the existing comparison, cached-reference and spatial-map APIs, with BT.709/BT.2020/Display P3 conversion and explicit luminance anchors; native HDR frontends require whole-image evaluation (48ceb607).
 - `compute_ssimulacra2_maps` / `compute_ssimulacra2_maps_with_config` with `Ssimulacra2Maps` / `Ssimulacra2ScaleMaps`: the per-scale, per-channel SSIM-error, edge-artifact and detail-lost terms the score pools. Opt-in; the score is bit-identical to the score-only path. Strip evaluation is refused for maps (242497f).
 - `Ssimulacra2Reference::compare_with_maps` / `compare_with_maps_with_config`: the same maps against a cached reference, bit-identical to the cold path (encoded, sub-8, alpha and linear inputs; both kernels). `Ssimulacra2Maps::diffmap`: one full-resolution map whose per-pixel shares decompose the score's weighted L1/L4 aggregates, so its mean is the weighted sum the score transforms (score rebuilt from the mean within 8.3e-8 on four fixtures). `Ssimulacra2Maps` gains `width`/`height` (input size) (242497f).
@@ -85,7 +93,6 @@ remains as a historical development snapshot; it was not published to crates.io.
 **Descriptor gating.** PQ/HLG transfers, narrow signal range, non-BT.709 primaries, and unmapped layouts error with `Ssimulacra2Error::UnsupportedInput` instead of being silently mis-scored — convert via `zenpixels-convert` upstream, or use the PU21 path (`hdr-pu`).
 
 ### Added
-- Add independent-stride planar RGB scoring, parent-cache region comparisons, and scoped progress.
 - `zenpixels` mandatory dep; `PixelSlice`/`PixelBuffer`/`PixelDescriptor`/`TransferFunction` re-exported. (7fc0e6be)
 - `Ssimulacra2Config::{strip, stop}` + `StripConfig`; `Ssimulacra2Config::strips(h)` / `.with_stop(&token)` conveniences. (7fc0e6be)
 - Alpha everywhere: RGBA/BGRA/RGBX/BGRX/GrayA layouts; premultiplied alpha un-multiplied on ingest; straight alpha composited onto the reference's 0.1/0.9 dual backgrounds — including cached (`Ssimulacra2Reference`) and linear-f32 inputs. (7fc0e6be)
@@ -142,7 +149,6 @@ in [the historical record](docs/history/pre-pixelslice-development.md).
 - **Zero-sized inputs are `Err(Ssimulacra2Error::InvalidImageSize)` instead of a panic.** Every `ToLinearRgb` impl now builds through `LinearRgbImage::try_new`; previously a 0-dimension `ImgRef` panicked inside `LinearRgbImage::new`. `InvalidImageSize`'s documentation now covers both this and the sub-8×8 strip case (4e5d42c)
 
 ### Added
-- Add independent-stride planar RGB scoring, parent-cache region comparisons, and scoped progress.
 
 - **`ToLinearRgb` for `yuvxyb::Yuv<T>` and `&yuvxyb::Yuv<T>`** (`T: yuvxyb::Pixel`, i.e. `u8` and `u16` — its only implementors), so planar YUV straight off a decoder is a first-class input to `compute_ssimulacra2`, `Ssimulacra2Reference` and the strip APIs. Unconvertible colour signalling returns `Err(Ssimulacra2Error::LinearRgbConversionFailed)`; verified reachable in yuvxyb 0.5.0 for H.273 MC=3 (`Reserved`) and MC=12 (`ChromaticityDerivedNonConstantLuminance`). `MatrixCoefficients::Unspecified` is *not* one of them — `Yuv::new` rewrites it — and neither is `ICtCp`, which converts fine against BT.709/BT.2020 primaries (4e5d42c, ff514ce)
 - **`ToLinearRgb` for `yuvxyb::Xyb`** — infallible, and the input type the crate's own `test_ssimulacra2` uses (4e5d42c)
