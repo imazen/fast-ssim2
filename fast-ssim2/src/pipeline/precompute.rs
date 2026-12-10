@@ -78,12 +78,17 @@ fn ref_scales(
     let mut out = Vec::with_capacity(NUM_SCALES);
     let mut pace = how_far::Paced::new(pulse, 1);
     let (mut gw, mut gh) = (w, h);
-    for _scale in 0..NUM_SCALES {
+    for scale in 0..NUM_SCALES {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
         if gw < 8 || gh < 8 {
             break;
         }
-        let (lin1_next, nw, nh) = downsample_planes(&lin1, w, h);
+        let has_next = scale + 1 < NUM_SCALES && w >= 8 && h >= 8;
+        let next = if has_next {
+            Some(downsample_planes(&lin1, w, h))
+        } else {
+            None
+        };
         let npix = w * h;
         let mut xyb1 = lin1;
         super::xyb_convert_intensity(
@@ -124,12 +129,12 @@ fn ref_scales(
                     o
                 })
                 .collect();
-            let t3 = |f: &[Vec<f32>], i: usize| {
-                [f[2 * i].clone(), f[2 * i + 1].clone(), f[2 * i + 2].clone()]
-            };
-            let _ = t3;
-            mu1 = [flat[0].clone(), flat[2].clone(), flat[4].clone()];
-            sigma1_sq = [flat[1].clone(), flat[3].clone(), flat[5].clone()];
+            let mut it = flat.into_iter();
+            let (m0, s0) = (it.next().unwrap(), it.next().unwrap());
+            let (m1, s1) = (it.next().unwrap(), it.next().unwrap());
+            let (m2, s2) = (it.next().unwrap(), it.next().unwrap());
+            mu1 = [m0, m1, m2];
+            sigma1_sq = [s0, s1, s2];
         } else {
             let mut tmp = vec![0f32; npix];
             let (mut mu1_a, mut s1_a) = (vec![0f32; npix], vec![0f32; npix]);
@@ -221,12 +226,16 @@ fn ref_scales(
             width: w,
             height: h,
         });
-        lin1 = lin1_next;
-        gw = w;
-        gh = h;
-        w = nw;
-        h = nh;
         pace.step(1).map_err(Ssimulacra2Error::Cancelled)?;
+        if let Some((lin1_next, nw, nh)) = next {
+            lin1 = lin1_next;
+            gw = w;
+            gh = h;
+            w = nw;
+            h = nh;
+        } else {
+            break;
+        }
     }
     pace.finish().map_err(Ssimulacra2Error::Cancelled)?;
     Ok(out)
@@ -403,6 +412,11 @@ impl ReferenceCache {
         self.has_alpha
     }
 
+    /// Borrow a cached reference stack by index.
+    pub(crate) fn stack(&self, si: usize) -> &[RefScale] {
+        &self.stacks[si]
+    }
+
     /// Source width in pixels.
     #[must_use]
     pub fn width(&self) -> usize {
@@ -481,51 +495,6 @@ impl ReferenceCache {
             .collect::<Result<Vec<f64>, Ssimulacra2Error>>()?;
         Ok(scores.into_iter().fold(f64::INFINITY, f64::min))
     }
-
-    /// [`Self::compare_stop_kernel`] that also returns the per-pixel terms of
-    /// each scale and, with alpha, the background whose composite scored
-    /// lower — the same selection as the cold map path.
-    pub(crate) fn compare_maps_kernel(
-        &self,
-        distorted: &EncodedSrgb,
-        pulse: &dyn how_far::Pulse,
-        kernel: Kernel,
-    ) -> Result<(f64, Vec<crate::Ssimulacra2ScaleMaps>, Option<f32>), Ssimulacra2Error> {
-        let stop: &dyn enough::Stop = pulse;
-        if distorted.width != self.width || distorted.height != self.height {
-            return Err(Ssimulacra2Error::NonMatchingImageDimensions);
-        }
-        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-        let rg = create_recursive_gaussian(1.5);
-        let run = |si: usize,
-                   bg: f32|
-         -> Result<(f64, Vec<crate::Ssimulacra2ScaleMaps>), Ssimulacra2Error> {
-            let refstack = &self.stacks[if self.has_alpha { si } else { 0 }];
-            let mut maps = Vec::with_capacity(refstack.len());
-            let scales = dist_scales(
-                &rg,
-                refstack,
-                linearize(distorted, bg),
-                self.width,
-                self.height,
-                pulse,
-                kernel,
-                Some(&mut maps),
-                255.0,
-            )?;
-            Ok((final_score(&scales), maps))
-        };
-        if self.has_alpha || distorted.alpha.is_some() {
-            let (lo, lo_maps) = run(0, 0.1)?;
-            let (hi, hi_maps) = run(1, 0.9)?;
-            let score = lo.min(hi);
-            let (maps, bg) = super::pick_alpha_maps(score, lo, Some(lo_maps), hi, Some(hi_maps))
-                .expect("both backgrounds produced maps");
-            return Ok((score, maps, bg));
-        }
-        let (score, maps) = run(0, 0.5)?;
-        Ok((score, maps, None))
-    }
 }
 
 /// Distorted-side scale walk against a cached reference stack —
@@ -545,9 +514,13 @@ fn dist_scales(
     let stop: &dyn enough::Stop = pulse;
     let mut scales = Vec::with_capacity(refstack.len());
     let mut pace = how_far::Paced::new(pulse, 1);
-    for rs in refstack {
+    for (scale_idx, rs) in refstack.iter().enumerate() {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-        let (lin2_next, _nw, _nh) = downsample_planes(&lin2, w, h);
+        let next = if scale_idx + 1 < refstack.len() {
+            Some(downsample_planes(&lin2, w, h))
+        } else {
+            None
+        };
         let npix = w * h;
         let mut xyb2 = lin2;
         super::xyb_convert_intensity(
@@ -592,11 +565,13 @@ fn dist_scales(
                     o
                 })
                 .collect();
-            let take3 =
-                |f: &[Vec<f32>], i: usize| [f[i].clone(), f[i + 1].clone(), f[i + 2].clone()];
-            sigma2_sq = take3(&flat, 0);
-            sigma12 = take3(&flat, 3);
-            mu2 = take3(&flat, 6);
+            let take3 = |it: &mut std::vec::IntoIter<Vec<f32>>| {
+                [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]
+            };
+            let mut it = flat.into_iter();
+            sigma2_sq = take3(&mut it);
+            sigma12 = take3(&mut it);
+            mu2 = take3(&mut it);
         } else {
             let mut tmp = vec![0f32; npix];
             let mut run = |a: &[f32], b: Option<&[f32]>| -> Vec<f32> {
@@ -622,7 +597,6 @@ fn dist_scales(
         }
         #[cfg(not(feature = "rayon"))]
         {
-            let mut mul = [vec![0f32; npix], vec![0f32; npix], vec![0f32; npix]];
             let mut tmp = vec![0f32; npix];
             let mut run = |a: &[f32], b: Option<&[f32]>| -> Vec<f32> {
                 let mut o = vec![0f32; npix];
@@ -644,7 +618,6 @@ fn dist_scales(
                 run(&xyb2[1], None),
                 run(&xyb2[2], None),
             ];
-            let _ = &mut mul;
         }
 
         let (avg_ssim, avg_edgediff) = if kernel == Kernel::Scalar {
@@ -761,10 +734,14 @@ fn dist_scales(
                 .map_err(Ssimulacra2Error::Cancelled)?,
             );
         }
-        lin2 = lin2_next;
-        w = rs.width.div_ceil(2);
-        h = rs.height.div_ceil(2);
         pace.step(1).map_err(Ssimulacra2Error::Cancelled)?;
+        if let Some((lin2_next, nw, nh)) = next {
+            lin2 = lin2_next;
+            w = nw;
+            h = nh;
+        } else {
+            break;
+        }
     }
     pace.finish().map_err(Ssimulacra2Error::Cancelled)?;
     Ok(scales)
@@ -857,52 +834,6 @@ impl ReferenceCache {
             accs.push(acc.finalise(opts));
         }
         Ok(accs.into_iter().fold(f64::INFINITY, f64::min))
-    }
-
-    /// [`Self::compare_strip`] against already-linear planes — the
-    /// distorted side streams row-slices of `lin2` without the
-    /// encoded-space linearization step. `si` selects the ref stack
-    /// (alpha caches have two, one per background).
-    pub(crate) fn compare_strip_linear_stack(
-        &self,
-        si: usize,
-        lin2: &[Vec<f32>; 3],
-        strip_height: usize,
-        halo: usize,
-        parallel: bool,
-        stop: &dyn enough::Stop,
-        kernel: Kernel,
-    ) -> Result<f64, Ssimulacra2Error> {
-        let (w, h) = (self.width, self.height);
-        if lin2[0].len() != w * h {
-            return Err(Ssimulacra2Error::NonMatchingImageDimensions);
-        }
-        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-        let opts = super::Opts {
-            kernel,
-            flavor: super::XybFlavor::CubeRoot,
-        };
-        let mut acc = super::strip::StripAcc::new(w, h);
-        super::strip::accumulate_strips_cached(
-            w,
-            h,
-            strip_height,
-            halo,
-            &self.stacks[si],
-            |y0, y1| {
-                let (a, b) = (y0 * w, y1 * w);
-                [
-                    lin2[0][a..b].to_vec(),
-                    lin2[1][a..b].to_vec(),
-                    lin2[2][a..b].to_vec(),
-                ]
-            },
-            opts,
-            parallel,
-            stop,
-            &mut acc,
-        )?;
-        Ok(acc.finalise(opts))
     }
 }
 
@@ -1082,17 +1013,19 @@ impl ReferenceCache {
         for (s, rs) in self.stacks[0][..count].iter().enumerate() {
             stop.check().map_err(Ssimulacra2Error::Cancelled)?;
             let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
-            for c in 0..3 {
-                resize_buffer(&mut scratch.next[c], nw * nh)?;
-                for oy in 0..nh {
-                    for ox in 0..nw {
-                        let (x0, x1) = (2 * ox, (2 * ox + 1).min(w - 1));
-                        let (y0, y1) = (2 * oy, (2 * oy + 1).min(h - 1));
-                        scratch.next[c][oy * nw + ox] = (scratch.lin[c][y0 * w + x0]
-                            + scratch.lin[c][y0 * w + x1]
-                            + scratch.lin[c][y1 * w + x0]
-                            + scratch.lin[c][y1 * w + x1])
-                            * 0.25;
+            if s + 1 < count {
+                for c in 0..3 {
+                    resize_buffer(&mut scratch.next[c], nw * nh)?;
+                    for oy in 0..nh {
+                        for ox in 0..nw {
+                            let (x0, x1) = (2 * ox, (2 * ox + 1).min(w - 1));
+                            let (y0, y1) = (2 * oy, (2 * oy + 1).min(h - 1));
+                            scratch.next[c][oy * nw + ox] = (scratch.lin[c][y0 * w + x0]
+                                + scratch.lin[c][y0 * w + x1]
+                                + scratch.lin[c][y1 * w + x0]
+                                + scratch.lin[c][y1 * w + x1])
+                                * 0.25;
+                        }
                     }
                 }
             }
@@ -1186,8 +1119,10 @@ impl ReferenceCache {
                     .map_err(Ssimulacra2Error::Cancelled)?,
                 );
             }
-            core::mem::swap(&mut scratch.lin, &mut scratch.next);
-            (w, h) = (nw, nh);
+            if s + 1 < count {
+                core::mem::swap(&mut scratch.lin, &mut scratch.next);
+                (w, h) = (nw, nh);
+            }
             pace.step(1).map_err(Ssimulacra2Error::Cancelled)?;
         }
         pace.finish().map_err(Ssimulacra2Error::Cancelled)?;

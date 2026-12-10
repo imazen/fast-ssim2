@@ -31,7 +31,8 @@ variant.
 Enable `zenpsy` to score Zenpixels 0.6 packed or planar frames using
 `fast_ssim2::zenpsy::Ssimulacra2`. Import `FrameView`, `EvalOpts`, and
 `prepare_reference` from `fast_ssim2::zenpsy::zenpsy_api`. The prepared
-reference supports repeated comparisons, optional difference maps, and
+reference supports repeated comparisons, optional difference maps,
+`prepare_region` for zero-copy borrowed parent-cache tile scoring, and
 `prepare_patch_session` for evaluating a replacement rectangle before
 accepting it. Packed inputs use eligible SDR RGB layouts. The planar path
 accepts linear-sRGB F32 RGB. For native HDR, use the standard scoring APIs
@@ -39,24 +40,24 @@ described below.
 
 ## Compare images
 
-Inputs are borrowed `PixelSlice` views. The descriptor declares the pixel
+Inputs are borrowed `PixelView` views. The descriptor declares the pixel
 layout and color semantics; stride is **bytes per row**, including padding.
 Dimensions are `u32`; stride is `usize`. Both images must have the same original
 width and height, even when they are smaller than 8×8.
 
 ```rust
-use fast_ssim2::{PixelDescriptor, PixelSlice, compute_ssimulacra2};
+use fast_ssim2::{PixelFormat, PixelView, compute_ssimulacra2};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = (16u32, 16u32);
     let source_bytes = vec![128u8; width as usize * height as usize * 3];
     let distorted_bytes = vec![120u8; source_bytes.len()];
     let stride = width as usize * 3;
-    let source = PixelSlice::new(
-        &source_bytes, width, height, stride, PixelDescriptor::RGB8_SRGB,
+    let source = PixelView::new(
+        &source_bytes, width, height, stride, PixelFormat::RGB8_SRGB,
     )?;
-    let distorted = PixelSlice::new(
-        &distorted_bytes, width, height, stride, PixelDescriptor::RGB8_SRGB,
+    let distorted = PixelView::new(
+        &distorted_bytes, width, height, stride, PixelFormat::RGB8_SRGB,
     )?;
     let score = compute_ssimulacra2(&source, &distorted)?;
     println!("SSIMULACRA2: {score}");
@@ -68,7 +69,7 @@ Higher scores indicate closer agreement. Identical images score 100; severe
 distortions can produce negative scores. Scores are not percentages, and a
 single threshold does not guarantee that a difference is invisible.
 
-`PixelBuffer` owners pass `&buffer.as_slice()`. With the `imgref` feature,
+`PixelBuf` owners pass `&buffer.as_view()`. With the `imgref` feature,
 `zenpixels` provides conversions from supported `imgref`/`rgb` pixel types.
 Raw interleaved bytes need no intermediate pixel vector.
 
@@ -90,13 +91,13 @@ or struct literals.
 
 ```rust
 use fast_ssim2::{
-    PixelDescriptor, PixelSlice, SimdImpl, Ssimulacra2Config, StripConfig,
+    PixelFormat, PixelView, SimdImpl, Ssimulacra2Config, StripConfig,
     compute_ssimulacra2_with_config,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pixels = vec![128u8; 16 * 16 * 3];
-    let image = PixelSlice::new(&pixels, 16, 16, 48, PixelDescriptor::RGB8_SRGB)?;
+    let image = PixelView::new(&pixels, 16, 16, 48, PixelFormat::RGB8_SRGB)?;
     let config = Ssimulacra2Config::default()
         .with_impl(SimdImpl::Scalar)
         .with_strip(StripConfig::new(128).with_halo_rows(96));
@@ -111,13 +112,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Interior boundaries are rounded to the pipeline's 32-row alignment.
 A requested height below eight returns `InvalidConfiguration`.
 
-Strip processing reduces the size of intermediate blur and metric buffers.
-**It is not a streaming input API:** input conversion still materializes
-whole-image buffers, and cached comparisons retain the full reference pyramid.
-Total memory therefore still includes terms proportional to image size.
-Strip boundaries and reduction order can change the score slightly; use
-whole-image mode when exact agreement with that mode is required. Increasing
-the halo trades more work for smaller boundary effects.
+Strip processing reduces the size of intermediate blur and metric buffers and
+streams rows directly from the borrowed `PixelView` without materializing a
+whole-image input buffer. Cached strip comparisons still retain the full
+reference pyramid. Strip boundaries and reduction order can change the score
+slightly; use whole-image mode when exact agreement with that mode is required.
+Increasing the halo trades more work for smaller boundary effects.
 
 Parallel strips require `rayon` and explicit
 `StripConfig::with_parallel_strips(true)`. Without the feature this option
@@ -127,15 +127,15 @@ once and increases intermediate memory use. Results merge in fixed strip order.
 ## Reuse a reference
 
 ```rust
-use fast_ssim2::{PixelDescriptor, PixelSlice, Ssimulacra2Reference};
+use fast_ssim2::{PixelFormat, PixelView, Ssimulacra2Reference};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source_bytes = vec![128u8; 16 * 16 * 3];
-    let source = PixelSlice::new(&source_bytes, 16, 16, 48, PixelDescriptor::RGB8_SRGB)?;
+    let source = PixelView::new(&source_bytes, 16, 16, 48, PixelFormat::RGB8_SRGB)?;
     let reference = Ssimulacra2Reference::new(&source)?;
     for value in [120u8, 124, 128] {
         let bytes = vec![value; source_bytes.len()];
-        let distorted = PixelSlice::new(&bytes, 16, 16, 48, PixelDescriptor::RGB8_SRGB)?;
+        let distorted = PixelView::new(&bytes, 16, 16, 48, PixelFormat::RGB8_SRGB)?;
         println!("{value}: {}", reference.compare(&distorted)?);
     }
     Ok(())
@@ -147,7 +147,11 @@ options because construction stores a full reference pyramid. Use
 `compare_with_config` to select strips for subsequent SDR comparisons; native
 HDR rejects strip options. The reference
 owns its data and can be shared across threads; cloning it copies its buffers.
-Comparisons allocate temporary storage; there is no zero-allocation scratch API.
+`Ssimulacra2Reference::compare` allocates temporary buffers per call. For
+reusable candidate storage, use `compare_linear_planes` /
+`compare_region_linear_planes` with `Ssimulacra2Scratch`, or enable `zenpsy`
+for `with_evaluation` and `PatchSession` lending with zero steady-state
+allocations.
 
 ## Spatial maps
 
@@ -159,14 +163,14 @@ scale, then a weighted sum and a nonlinear transform. The returned score is
 bit-identical to `compute_ssimulacra2_with_config` with the same configuration.
 
 ```rust
-use fast_ssim2::{PixelDescriptor, PixelSlice, compute_ssimulacra2_maps};
+use fast_ssim2::{PixelFormat, PixelView, compute_ssimulacra2_maps};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a: Vec<u8> = (0..32 * 32 * 3).map(|i| (i * 7 % 251) as u8).collect();
     let mut b = a.clone();
     b[3 * (16 * 32 + 16)] ^= 0x40; // one changed pixel
-    let source = PixelSlice::new(&a, 32, 32, 96, PixelDescriptor::RGB8_SRGB)?;
-    let distorted = PixelSlice::new(&b, 32, 32, 96, PixelDescriptor::RGB8_SRGB)?;
+    let source = PixelView::new(&a, 32, 32, 96, PixelFormat::RGB8_SRGB)?;
+    let distorted = PixelView::new(&b, 32, 32, 96, PixelFormat::RGB8_SRGB)?;
     let maps = compute_ssimulacra2_maps(&source, &distorted)?;
     let finest = &maps.scales[0];
     assert_eq!((finest.width, finest.height), (32, 32));
@@ -201,11 +205,11 @@ interrupt a pixel operation already in progress.
 An already-cancelled token returns `Ssimulacra2Error::Cancelled`.
 
 ```rust
-use fast_ssim2::{PixelDescriptor, PixelSlice, Ssimulacra2Config, compute_ssimulacra2_with_config};
+use fast_ssim2::{PixelFormat, PixelView, Ssimulacra2Config, compute_ssimulacra2_with_config};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = vec![128u8; 16 * 16 * 3];
-    let image = PixelSlice::new(&bytes, 16, 16, 48, PixelDescriptor::RGB8_SRGB)?;
+    let image = PixelView::new(&bytes, 16, 16, 48, PixelFormat::RGB8_SRGB)?;
     // Replace Unstoppable with your application's enough::Stop implementation.
     let stop = enough::Unstoppable;
     let config = Ssimulacra2Config::default().with_stop(&stop);
@@ -248,14 +252,14 @@ upstream, for example with [zenpixels-convert](https://lib.rs/crates/zenpixels-c
 ## HDR
 
 The standard scoring functions, cached references and spatial maps accept
-native HDR without a feature flag: PQ/HLG in u8/u16/f32, and linear f32 with
+native HDR without a feature flag: PQ and scene-referred HLG in u8/u16/f32, and linear f32 with
 BT.709, BT.2020 or Display P3 primaries. They keep the reference's cube-root
 XYB encoding and weights. Signal range must be full; RGB/RGBA, BGRX/BGRA u8,
 and grayscale layouts support padded rows.
 
 Linear samples are relative to a luminance anchor. Defaults match the pinned
 C++ reference: 255 nits for linear, 10000 for PQ, and 1000 for HLG. Set
-`PixelSlice::with_diffuse_white(zenpixels::DiffuseWhite::new(nits))` to state
+`PixelFormat::with_diffuse_white` with a validated `DiffuseWhite` to state
 the luminance represented by linear 1.0, or the HLG display peak. For absolute
 linear nits, use an anchor of 1.0. Linear values above 1 and negative
 gamut-conversion results are retained. PQ/HLG, wide-gamut and anchored-linear
@@ -264,17 +268,16 @@ inputs require whole-image evaluation; strip options return `InvalidConfiguratio
 For example, linear BT.2020 with 1.0 representing 1000 nits:
 
 ```rust
-use fast_ssim2::{compute_ssimulacra2, PixelDescriptor, PixelSlice};
-use zenpixels::{ColorPrimaries, DiffuseWhite};
+use fast_ssim2::{compute_ssimulacra2, PixelFormat, PixelView};
+use zenpixels::{DiffuseWhite, Primaries};
 
 let source = [0.25_f32, 0.5, 0.75];
 let distorted = [0.26_f32, 0.5, 0.74];
-let descriptor = PixelDescriptor::RGBF32_LINEAR
-    .with_primaries(ColorPrimaries::Bt2020);
-let a = PixelSlice::new(bytemuck::cast_slice(&source), 1, 1, 12, descriptor)?
-    .with_diffuse_white(DiffuseWhite::new(1000.0));
-let b = PixelSlice::new(bytemuck::cast_slice(&distorted), 1, 1, 12, descriptor)?
-    .with_diffuse_white(DiffuseWhite::new(1000.0));
+let descriptor = PixelFormat::RGBF32_LINEAR
+    .with_primaries(Primaries::Bt2020)?
+    .with_diffuse_white(DiffuseWhite::new(1000.0).unwrap());
+let a = PixelView::new(bytemuck::cast_slice(&source), 1, 1, 12, &descriptor)?;
+let b = PixelView::new(bytemuck::cast_slice(&distorted), 1, 1, 12, &descriptor)?;
 assert!(compute_ssimulacra2(&a, &b)?.is_finite());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -316,6 +319,7 @@ on those calls during migration. The feature and functions remain available.
 |---|---|
 | `imgref` | Forward `zenpixels/imgref` conversions |
 | `rayon` | Parallel kernels and opt-in parallel strips |
+| `zenpsy` | Zenpixels 0.6 frame views and ZenPsyAPI scoring, diffmaps, and patch sessions |
 | `hdr-pu` | Deprecated PU21 score variant; native HDR needs no feature |
 | `unstable-internals` | Development tools only; exposes kernels without an API stability guarantee |
 

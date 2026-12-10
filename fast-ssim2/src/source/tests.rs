@@ -1,8 +1,8 @@
 use super::*;
-use zenpixels::PixelDescriptor;
+use zenpixels::PixelFormat;
 
-fn floats(values: &[f32], desc: PixelDescriptor, stride: usize) -> PixelSlice<'_> {
-    PixelSlice::new(bytemuck::cast_slice(values), 1, 2, stride, desc).unwrap()
+fn floats(values: &[f32], desc: PixelFormat, stride: usize) -> PixelView<'_> {
+    PixelView::new(bytemuck::cast_slice(values), 1, 2, stride, desc).unwrap()
 }
 
 #[test]
@@ -10,39 +10,120 @@ fn linear_alpha_and_gray_respect_layout_and_stride() {
     let rgba = [
         0.2, 0.4, 0.6, 0.5, 99.0, 99.0, 99.0, 99.0, 0.8, 0.6, 0.4, 0.25,
     ];
-    let p = funnel(&floats(&rgba, PixelDescriptor::RGBAF32_LINEAR, 32)).unwrap();
-    let PreparedInput::Linear { planes, alpha, .. } = p else {
-        panic!("linear expected")
-    };
-    assert_eq!(planes, [vec![0.2, 0.8], vec![0.4, 0.6], vec![0.6, 0.4]]);
-    assert_eq!(alpha.unwrap(), [0.5, 0.25]);
+    let v = floats(&rgba, PixelFormat::RGBAF32_LINEAR, 32);
+    let p = validate_input(&v).unwrap();
+    assert!(p.has_alpha());
+    let bg0 = p.linearize_stop(0.0, false, &enough::Unstoppable).unwrap();
+    let bg1 = p.linearize_stop(1.0, false, &enough::Unstoppable).unwrap();
+    assert_eq!(bg0, [vec![0.1, 0.2], vec![0.2, 0.15], vec![0.3, 0.1]]);
+    assert_eq!(bg1, [vec![0.6, 0.95], vec![0.7, 0.9], vec![0.8, 0.85]]);
     for premult in [false, true] {
         let gray = if premult {
             [0.125, 0.5, 99.0, 99.0, 0.1875, 0.25]
         } else {
             [0.25, 0.5, 99.0, 99.0, 0.75, 0.25]
         };
-        let desc = PixelDescriptor::GRAYAF32_LINEAR.with_alpha(Some(if premult {
+        let desc = zenpixels::PixelFormat::new(
+            zenpixels::SampleLayout::GRAYAF32,
+            zenpixels::ColorSpace::GRAY_LINEAR.with_alpha(zenpixels::AlphaMode::Straight),
+        )
+        .unwrap()
+        .with_alpha(if premult {
             AlphaMode::Premultiplied
         } else {
             AlphaMode::Straight
-        }));
-        let p = funnel(&floats(&gray, desc, 16)).unwrap();
-        let PreparedInput::Linear { planes, alpha, .. } = p else {
-            panic!("linear expected")
-        };
+        })
+        .unwrap();
+        let v = floats(&gray, desc, 16);
+        let p = validate_input(&v).unwrap();
+        assert!(p.has_alpha());
+        let bg0 = p.linearize_stop(0.0, false, &enough::Unstoppable).unwrap();
+        let bg1 = p.linearize_stop(1.0, false, &enough::Unstoppable).unwrap();
         assert_eq!(
-            planes,
-            [vec![0.25, 0.75], vec![0.25, 0.75], vec![0.25, 0.75]]
+            bg0,
+            [
+                vec![0.125, 0.1875],
+                vec![0.125, 0.1875],
+                vec![0.125, 0.1875]
+            ]
         );
-        assert_eq!(alpha.unwrap(), [0.5, 0.25]);
+        assert_eq!(
+            bg1,
+            [
+                vec![0.625, 0.9375],
+                vec![0.625, 0.9375],
+                vec![0.625, 0.9375]
+            ]
+        );
     }
     let gray = [0.25, 99.0, 0.75];
-    let p = funnel(&floats(&gray, PixelDescriptor::GRAYF32_LINEAR, 8)).unwrap();
-    let PreparedInput::Linear { planes, .. } = p else {
-        panic!("linear expected")
-    };
-    assert_eq!(planes[0], [0.25, 0.75]);
+    let v = floats(&gray, PixelFormat::GRAYF32_LINEAR, 8);
+    let p = validate_input(&v).unwrap();
+    assert!(!p.has_alpha());
+    let lin = p.linearize_stop(0.5, false, &enough::Unstoppable).unwrap();
+    assert_eq!(lin[0], [0.25, 0.75]);
+    assert_eq!(lin[1], [0.25, 0.75]);
+    assert_eq!(lin[2], [0.25, 0.75]);
+}
+
+#[test]
+fn rejects_custom_primaries_non_rgb_spaces_and_srgb_diffuse_white() {
+    let bytes = [128u8; 8 * 8 * 3];
+    // Custom CIE 1931 primaries must not silently fall back to BT.709.
+    let custom = zenpixels::CustomPrimaries::new(
+        (0.7347, 0.2653),
+        (0.0, 1.0),
+        (0.0001, -0.077),
+        (0.3127, 0.3290),
+    )
+    .unwrap();
+    let custom_srgb = PixelFormat::new(
+        SampleLayout::RGB8,
+        ColorSpace::SRGB.with_custom_primaries(custom),
+    )
+    .unwrap();
+    let view = PixelView::new(&bytes, 8, 8, 24, &custom_srgb).unwrap();
+    assert!(matches!(
+        validate_input(&view),
+        Err(Ssimulacra2Error::UnsupportedInput(_))
+    ));
+
+    let floats_rgb = [0.5f32; 8 * 8 * 3];
+    let custom_lin = PixelFormat::new(
+        SampleLayout::RGBF32,
+        ColorSpace::LINEAR_SRGB.with_custom_primaries(custom),
+    )
+    .unwrap();
+    let view = PixelView::new(bytemuck::cast_slice(&floats_rgb), 8, 8, 96, &custom_lin).unwrap();
+    assert!(matches!(
+        validate_input(&view),
+        Err(Ssimulacra2Error::UnsupportedInput(_))
+    ));
+
+    // Non-RGB/Gray color spaces (Oklab, Untagged) must be refused.
+    for fmt in [
+        PixelFormat::OKLAB_F32,
+        PixelFormat::new(
+            SampleLayout::RGBF32,
+            ColorSpace::untagged(3, AlphaMode::None),
+        )
+        .unwrap(),
+    ] {
+        let view = PixelView::new(bytemuck::cast_slice(&floats_rgb), 8, 8, 96, &fmt).unwrap();
+        assert!(matches!(
+            validate_input(&view),
+            Err(Ssimulacra2Error::UnsupportedInput(_))
+        ));
+    }
+
+    // Custom diffuse white on SDR sRGB must not be silently ignored.
+    let srgb_anchored =
+        PixelFormat::RGB8_SRGB.with_diffuse_white(zenpixels::DiffuseWhite::new(203.0).unwrap());
+    let view = PixelView::new(&bytes, 8, 8, 24, &srgb_anchored).unwrap();
+    assert!(matches!(
+        validate_input(&view),
+        Err(Ssimulacra2Error::UnsupportedInput(_))
+    ));
 }
 
 #[cfg(feature = "hdr-pu")]
@@ -50,12 +131,12 @@ fn linear_alpha_and_gray_respect_layout_and_stride() {
 fn hdr_layouts_decode_the_same_colors() {
     use crate::pipeline::pu21::{hlg_triple_to_nits, pq_channel_to_nits};
     for transfer in [
-        TransferFunction::Pq,
-        TransferFunction::Hlg,
-        TransferFunction::Linear,
+        Transfer::Pq,
+        Transfer::Hlg(zenpixels::HlgMode::Scene),
+        Transfer::Linear,
     ] {
         for bits in [8, 16, 32] {
-            if transfer == TransferFunction::Linear && bits != 32 {
+            if transfer == Transfer::Linear && bits != 32 {
                 continue;
             }
             for gray in [false, true] {
@@ -64,20 +145,31 @@ fn hdr_layouts_decode_the_same_colors() {
                         continue;
                     }
                     let desc = match (bits, gray, alpha) {
-                        (8, false, false) => PixelDescriptor::RGB8_SRGB,
-                        (8, false, true) => PixelDescriptor::RGBA8_SRGB,
-                        (8, true, false) => PixelDescriptor::GRAY8_SRGB,
-                        (16, false, false) => PixelDescriptor::RGB16_SRGB,
-                        (16, false, true) => PixelDescriptor::RGBA16_SRGB,
-                        (16, true, false) => PixelDescriptor::GRAY16_SRGB,
-                        (16, true, true) => PixelDescriptor::GRAYA16_SRGB,
-                        (32, false, false) => PixelDescriptor::RGBF32_LINEAR,
-                        (32, false, true) => PixelDescriptor::RGBAF32_LINEAR,
-                        (32, true, false) => PixelDescriptor::GRAYF32_LINEAR,
-                        (32, true, true) => PixelDescriptor::GRAYAF32_LINEAR,
+                        (8, false, false) => PixelFormat::RGB8_SRGB,
+                        (8, false, true) => PixelFormat::RGBA8_SRGB,
+                        (8, true, false) => PixelFormat::GRAY8_SRGB,
+                        (16, false, false) => PixelFormat::RGB16_SRGB,
+                        (16, false, true) => PixelFormat::RGBA16_SRGB,
+                        (16, true, false) => PixelFormat::GRAY16_SRGB,
+                        (16, true, true) => zenpixels::PixelFormat::new(
+                            zenpixels::SampleLayout::GRAYA16,
+                            zenpixels::ColorSpace::GRAY_SRGB
+                                .with_alpha(zenpixels::AlphaMode::Straight),
+                        )
+                        .unwrap(),
+                        (32, false, false) => PixelFormat::RGBF32_LINEAR,
+                        (32, false, true) => PixelFormat::RGBAF32_LINEAR,
+                        (32, true, false) => PixelFormat::GRAYF32_LINEAR,
+                        (32, true, true) => zenpixels::PixelFormat::new(
+                            zenpixels::SampleLayout::GRAYAF32,
+                            zenpixels::ColorSpace::GRAY_LINEAR
+                                .with_alpha(zenpixels::AlphaMode::Straight),
+                        )
+                        .unwrap(),
                         _ => unreachable!(),
                     }
-                    .with_transfer(transfer);
+                    .with_transfer(transfer)
+                    .unwrap();
                     let values: &[u8] = if gray {
                         &[51, 128]
                     } else {
@@ -96,17 +188,14 @@ fn hdr_layouts_decode_the_same_colors() {
                     let mut bytes = pixel.clone();
                     bytes.resize(stride, 0xff);
                     bytes.extend_from_slice(&pixel);
-                    let slice = PixelSlice::new(&bytes, 1, 2, stride, desc).unwrap();
-                    let PreparedInput::Linear {
+                    let slice = PixelView::new(&bytes, 1, 2, stride, &desc).unwrap();
+                    let NitsInput {
                         planes, alpha: a, ..
-                    } = funnel_nits(&slice).unwrap()
-                    else {
-                        panic!("linear expected")
-                    };
+                    } = funnel_nits(&slice).unwrap();
                     let rgb = if gray { [0.2; 3] } else { [0.2, 0.4, 0.6] };
                     let expected = match transfer {
-                        TransferFunction::Pq => rgb.map(pq_channel_to_nits),
-                        TransferFunction::Hlg => hlg_triple_to_nits(rgb),
+                        Transfer::Pq => rgb.map(pq_channel_to_nits),
+                        Transfer::Hlg(zenpixels::HlgMode::Scene) => hlg_triple_to_nits(rgb),
                         _ => rgb,
                     };
                     for c in 0..3 {
@@ -124,16 +213,13 @@ fn hdr_layouts_decode_the_same_colors() {
                         for y in 0..2 {
                             bgr.swap(y * stride, y * stride + 2);
                         }
-                        let desc = PixelDescriptor::BGRA8_SRGB.with_transfer(transfer);
-                        let slice = PixelSlice::new(&bgr, 1, 2, stride, desc).unwrap();
-                        let PreparedInput::Linear {
+                        let desc = PixelFormat::BGRA8_SRGB.with_transfer(transfer).unwrap();
+                        let slice = PixelView::new(&bgr, 1, 2, stride, &desc).unwrap();
+                        let NitsInput {
                             planes: bgr_planes,
                             alpha: bgr_alpha,
                             ..
-                        } = funnel_nits(&slice).unwrap()
-                        else {
-                            panic!("linear expected")
-                        };
+                        } = funnel_nits(&slice).unwrap();
                         assert_eq!(planes, bgr_planes);
                         assert_eq!(a, bgr_alpha);
                     }
@@ -176,16 +262,20 @@ fn native_hdr_gray_power_keeps_cpp_rounding() {
     // Independent C++ frontend-gray capture, HLG at 1000 nits, code 271/65535.
     // f64::powf followed by an f32 cast differs by one bit from this oracle.
     let samples = [f32::from_bits(0x3b878088)];
-    let image = PixelSlice::new(
+    let image = PixelView::new(
         bytemuck::cast_slice(&samples),
         1,
         1,
         4,
-        PixelDescriptor::GRAYF32_LINEAR.with_transfer(TransferFunction::Hlg),
+        PixelFormat::GRAYF32_LINEAR
+            .with_transfer(Transfer::Hlg(zenpixels::HlgMode::Scene))
+            .unwrap(),
     )
     .unwrap();
-    let prepared = funnel(&image).unwrap();
-    let linear = crate::linearize_prepared(&prepared, 1, 0.5);
+    let prepared = validate_input(&image).unwrap();
+    let linear = prepared
+        .linearize_stop(0.5, false, &enough::Unstoppable)
+        .unwrap();
     for plane in &linear {
         assert_eq!(plane[0].to_bits(), 0x3508bc8e);
     }
@@ -193,8 +283,7 @@ fn native_hdr_gray_power_keeps_cpp_rounding() {
 
 #[test]
 fn native_hdr_frontend_matches_cpp() {
-    use std::sync::Arc;
-    let mut descriptor = PixelDescriptor::RGBF32_LINEAR;
+    let mut descriptor = PixelFormat::RGBF32_LINEAR;
     let mut target = 255.0;
     let mut bg = 0.5;
     for line in include_str!("native_hdr_cpp.tsv")
@@ -213,27 +302,34 @@ fn native_hdr_frontend_matches_cpp() {
         {
             let fields: Vec<_> = case.split_whitespace().collect();
             descriptor = if line.starts_with("case-gray") {
-                PixelDescriptor::GRAYAF32_LINEAR
+                zenpixels::PixelFormat::new(
+                    zenpixels::SampleLayout::GRAYAF32,
+                    zenpixels::ColorSpace::GRAY_LINEAR.with_alpha(zenpixels::AlphaMode::Straight),
+                )
+                .unwrap()
             } else {
-                PixelDescriptor::RGBAF32_LINEAR
+                PixelFormat::RGBAF32_LINEAR
             }
             .with_transfer(match fields[0] {
-                "8" => TransferFunction::Linear,
-                "16" => TransferFunction::Pq,
-                "18" => TransferFunction::Hlg,
+                "8" => Transfer::Linear,
+                "16" => Transfer::Pq,
+                "18" => Transfer::Hlg(zenpixels::HlgMode::Scene),
                 _ => panic!("transfer"),
             })
+            .unwrap()
             .with_primaries(match fields[1] {
-                "1" => zenpixels::ColorPrimaries::Bt709,
-                "9" => zenpixels::ColorPrimaries::Bt2020,
-                "11" => zenpixels::ColorPrimaries::DisplayP3,
+                "1" => zenpixels::Primaries::Bt709,
+                "9" => zenpixels::Primaries::Bt2020,
+                "11" => zenpixels::Primaries::DisplayP3,
                 _ => panic!("primaries"),
             })
+            .unwrap()
             .with_alpha(if fields[4] == "1" {
-                Some(AlphaMode::Straight)
+                AlphaMode::Straight
             } else {
-                None
-            });
+                AlphaMode::Opaque
+            })
+            .unwrap();
             target = fields[2].parse::<f32>().unwrap();
             bg = fields[3].parse::<f32>().unwrap();
             continue;
@@ -243,25 +339,25 @@ fn native_hdr_frontend_matches_cpp() {
             .map(|i| f32::from_bits(u32::from_str_radix(&line[i * 8..i * 8 + 8], 16).unwrap()))
             .collect();
         let gray = [values[0], values[3]];
-        let samples = if descriptor.format == PixelFormat::GrayAF32 {
+        let samples = if descriptor.layout() == zenpixels::SampleLayout::GRAYAF32 {
             &gray[..]
         } else {
             &values[..4]
         };
-        let image = PixelSlice::new(
+        let image = PixelView::new(
             bytemuck::cast_slice(samples),
             1,
             1,
-            descriptor.format.bytes_per_pixel(),
-            descriptor,
+            descriptor.layout().bytes_per_pixel(),
+            descriptor
+                .clone()
+                .with_diffuse_white(zenpixels::DiffuseWhite::new(target).unwrap()),
         )
-        .unwrap()
-        .with_color_context(Arc::new(
-            zenpixels::ColorContext::default()
-                .with_diffuse_white(zenpixels::DiffuseWhite::new(target)),
-        ));
-        let prepared = funnel(&image).unwrap();
-        let linear = crate::linearize_prepared(&prepared, 1, bg);
+        .unwrap();
+        let prepared = validate_input(&image).unwrap();
+        let linear = prepared
+            .linearize_stop(bg, false, &enough::Unstoppable)
+            .unwrap();
         for c in 0..3 {
             assert_eq!(
                 linear[c][0].to_bits(),
@@ -304,21 +400,24 @@ fn native_hdr_dense_frontend_matches_cpp() {
         fmt::Write,
         io::Write as IoWrite,
         process::{Command, Stdio},
-        sync::Arc,
     };
     let oracle =
         std::env::var_os("SSIM2_HDR_ORACLE").expect("SSIM2_HDR_ORACLE must name the C++ oracle");
     let mut checked = 0usize;
     for (tf, transfer, targets) in [
-        (8, TransferFunction::Linear, &[255.0, 203.0][..]),
-        (16, TransferFunction::Pq, &[10000.0, 255.0][..]),
-        (18, TransferFunction::Hlg, &[1000.0, 300.0, 203.0][..]),
+        (8, Transfer::Linear, &[255.0, 203.0][..]),
+        (16, Transfer::Pq, &[10000.0, 255.0][..]),
+        (
+            18,
+            Transfer::Hlg(zenpixels::HlgMode::Scene),
+            &[1000.0, 300.0, 203.0][..],
+        ),
     ] {
         for (p, primaries, gray) in [
-            (1, zenpixels::ColorPrimaries::Bt709, false),
-            (9, zenpixels::ColorPrimaries::Bt2020, false),
-            (11, zenpixels::ColorPrimaries::DisplayP3, false),
-            (1, zenpixels::ColorPrimaries::Bt709, true),
+            (1, zenpixels::Primaries::Bt709, false),
+            (9, zenpixels::Primaries::Bt2020, false),
+            (11, zenpixels::Primaries::DisplayP3, false),
+            (1, zenpixels::Primaries::Bt709, true),
         ] {
             for &target in targets {
                 for alpha in [false, true] {
@@ -365,35 +464,51 @@ fn native_hdr_dense_frontend_matches_cpp() {
                             .iter()
                             .map(|&v| v as f32 * (1.0 / 65535.0))
                             .collect();
-                        let desc = match (transfer == TransferFunction::Linear, gray) {
-                            (true, false) => PixelDescriptor::RGBAF32_LINEAR,
-                            (true, true) => PixelDescriptor::GRAYAF32_LINEAR,
-                            (false, false) => PixelDescriptor::RGBA16_SRGB,
-                            (false, true) => PixelDescriptor::GRAYA16_SRGB,
+                        let desc = match (transfer == Transfer::Linear, gray) {
+                            (true, false) => PixelFormat::RGBAF32_LINEAR,
+                            (true, true) => zenpixels::PixelFormat::new(
+                                zenpixels::SampleLayout::GRAYAF32,
+                                zenpixels::ColorSpace::GRAY_LINEAR
+                                    .with_alpha(zenpixels::AlphaMode::Straight),
+                            )
+                            .unwrap(),
+                            (false, false) => PixelFormat::RGBA16_SRGB,
+                            (false, true) => zenpixels::PixelFormat::new(
+                                zenpixels::SampleLayout::GRAYA16,
+                                zenpixels::ColorSpace::GRAY_SRGB
+                                    .with_alpha(zenpixels::AlphaMode::Straight),
+                            )
+                            .unwrap(),
                         };
                         let desc = desc
                             .with_transfer(transfer)
+                            .unwrap()
                             .with_primaries(primaries)
-                            .with_alpha(alpha.then_some(AlphaMode::Straight));
-                        let bytes = if transfer == TransferFunction::Linear {
+                            .unwrap()
+                            .with_alpha(if alpha {
+                                AlphaMode::Straight
+                            } else {
+                                AlphaMode::Opaque
+                            })
+                            .unwrap();
+                        let bytes = if transfer == Transfer::Linear {
                             bytemuck::cast_slice(&floats)
                         } else {
                             bytemuck::cast_slice(&samples)
                         };
-                        let image = PixelSlice::new(
+                        let image = PixelView::new(
                             bytes,
                             65536,
                             1,
-                            65536 * desc.format.bytes_per_pixel(),
-                            desc,
+                            65536 * desc.layout().bytes_per_pixel(),
+                            desc.clone()
+                                .with_diffuse_white(zenpixels::DiffuseWhite::new(target).unwrap()),
                         )
-                        .unwrap()
-                        .with_color_context(Arc::new(
-                            zenpixels::ColorContext::default()
-                                .with_diffuse_white(zenpixels::DiffuseWhite::new(target)),
-                        ));
-                        let prepared = funnel(&image).unwrap();
-                        let linear = crate::linearize_prepared(&prepared, 65536, *bg);
+                        .unwrap();
+                        let prepared = validate_input(&image).unwrap();
+                        let linear = prepared
+                            .linearize_stop(*bg, false, &enough::Unstoppable)
+                            .unwrap();
                         let mut xyb = linear.clone();
                         crate::pipeline::simd::planes_to_positive_xyb_matrix_simd(
                             &mut xyb,

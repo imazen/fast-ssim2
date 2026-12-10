@@ -2,8 +2,8 @@
 #[path = "common/native_hdr.rs"]
 mod native_hdr;
 use fast_ssim2::{
-    PixelDescriptor, PixelSlice, Ssimulacra2Config, Ssimulacra2Error, Ssimulacra2Reference,
-    StripConfig, TransferFunction, compute_ssimulacra2, compute_ssimulacra2_maps_with_config,
+    PixelFormat, PixelView, Ssimulacra2Config, Ssimulacra2Error, Ssimulacra2Reference, StripConfig,
+    Transfer, compute_ssimulacra2, compute_ssimulacra2_maps_with_config,
     compute_ssimulacra2_with_config,
 };
 use native_hdr::Case;
@@ -102,7 +102,7 @@ fn native_hdr_scores_maps_and_cpp_reference() {
 
 #[test]
 fn native_default_targets_and_strided_integer_layouts() {
-    for transfer in [TransferFunction::Pq, TransferFunction::Hlg] {
+    for transfer in [Transfer::Pq, Transfer::Hlg(zenpixels::HlgMode::Scene)] {
         for (width, height) in [(1, 2), (17, 13)] {
             for alpha in [false, true] {
                 for bgr in [false, true] {
@@ -133,19 +133,20 @@ fn native_default_targets_and_strided_integer_layouts() {
                         }
                     }
                     let desc = if bgr {
-                        PixelDescriptor::BGRA8_SRGB
+                        PixelFormat::BGRA8_SRGB
                     } else {
-                        PixelDescriptor::RGBA8_SRGB
+                        PixelFormat::RGBA8_SRGB
                     }
-                    .with_transfer(transfer);
+                    .with_transfer(transfer)
+                    .unwrap();
                     let a =
-                        PixelSlice::new(&rgba, width as u32, height as u32, stride, desc).unwrap();
-                    let b = PixelSlice::new(
+                        PixelView::new(&rgba, width as u32, height as u32, stride, &desc).unwrap();
+                    let b = PixelView::new(
                         bytemuck::cast_slice(&floats),
                         width as u32,
                         height as u32,
                         width * 16,
-                        PixelDescriptor::RGBAF32_LINEAR.with_transfer(transfer),
+                        PixelFormat::RGBAF32_LINEAR.with_transfer(transfer).unwrap(),
                     )
                     .unwrap();
                     assert_eq!(compute_ssimulacra2(&a, &b).unwrap(), 100.0, "{desc:?}");
@@ -250,62 +251,63 @@ fn native_hdr_validates_anchors_and_honors_cancellation() {
         ));
     }
     for target in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-        let invalid = case
-            .image(&pixels, false)
-            .with_diffuse_white(zenpixels::DiffuseWhite::new(target));
-        assert!(matches!(
-            compute_ssimulacra2(&invalid, &invalid),
-            Err(Ssimulacra2Error::UnsupportedInput(_))
-        ));
+        assert!(zenpixels::DiffuseWhite::new(target).is_none());
     }
 }
 
 #[test]
-#[allow(deprecated)] // Validate alpha rejection through every retained entry point.
 fn alpha_metadata_without_a_stored_channel_is_rejected() {
-    use zenpixels::{AlphaMode, PixelFormat};
-    for format in [
-        PixelFormat::Rgb8,
-        PixelFormat::Rgb16,
-        PixelFormat::RgbF32,
-        PixelFormat::Gray8,
-        PixelFormat::Gray16,
-        PixelFormat::GrayF32,
+    use zenpixels::{AlphaMode, SampleLayout};
+    for layout in [
+        SampleLayout::RGB8,
+        SampleLayout::RGB16,
+        SampleLayout::RGBF32,
+        SampleLayout::GRAY8,
+        SampleLayout::GRAY16,
+        SampleLayout::GRAYF32,
     ] {
         for transfer in [
-            TransferFunction::Srgb,
-            TransferFunction::Pq,
-            TransferFunction::Hlg,
-            TransferFunction::Linear,
+            Transfer::Srgb,
+            Transfer::Pq,
+            Transfer::Hlg(zenpixels::HlgMode::Scene),
+            Transfer::Linear,
         ] {
             for alpha in [AlphaMode::Straight, AlphaMode::Premultiplied] {
-                let mut desc = PixelDescriptor::RGB8_SRGB
-                    .with_transfer(transfer)
-                    .with_alpha(Some(alpha));
-                desc.format = format;
-                let bpp = format.bytes_per_pixel();
-                let data = vec![0u32; 64 * bpp / 4];
-                let image =
-                    PixelSlice::new(bytemuck::cast_slice(&data), 8, 8, 8 * bpp, desc).unwrap();
+                let color = if layout.order() == zenpixels::ChannelOrder::Gray {
+                    zenpixels::ColorSpace::GRAY_SRGB
+                } else {
+                    zenpixels::ColorSpace::SRGB
+                };
+                let format = color.with_transfer(transfer).with_alpha(alpha);
                 assert!(
-                    matches!(
-                        compute_ssimulacra2(&image, &image),
-                        Err(Ssimulacra2Error::UnsupportedInput(_))
-                    ),
-                    "{desc:?}"
+                    PixelFormat::new(layout, format.clone()).is_err(),
+                    "{layout:?}: {format:?}"
                 );
-                assert!(matches!(
-                    Ssimulacra2Reference::new(&image),
-                    Err(Ssimulacra2Error::UnsupportedInput(_))
-                ));
-                #[cfg(feature = "hdr-pu")]
-                if transfer != TransferFunction::Srgb {
-                    assert!(matches!(
-                        fast_ssim2::compute_ssimulacra2_pu(&image, &image),
-                        Err(Ssimulacra2Error::UnsupportedInput(_))
-                    ));
-                }
             }
         }
     }
+}
+
+#[test]
+fn zenpixels_metadata_requires_supported_orientation_and_hlg_mode() {
+    let data = [0u16; 8 * 8 * 3];
+    let bytes = bytemuck::cast_slice(&data);
+    let rotated = PixelView::from_bytes(bytes, 8, 8, PixelFormat::RGB16_SRGB)
+        .unwrap()
+        .with_orientation(zenpixels::Orientation::Rotate90);
+    assert!(matches!(
+        compute_ssimulacra2(&rotated, &rotated),
+        Err(Ssimulacra2Error::UnsupportedInput(
+            "apply orientation before scoring"
+        ))
+    ));
+
+    let display_referred =
+        PixelView::from_bytes(bytes, 8, 8, PixelFormat::RGB16_BT2100_HLG_1000).unwrap();
+    assert!(matches!(
+        compute_ssimulacra2(&display_referred, &display_referred),
+        Err(Ssimulacra2Error::UnsupportedInput(
+            "native HLG scoring requires scene-referred input"
+        ))
+    ));
 }

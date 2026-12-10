@@ -25,7 +25,7 @@ pub use pipeline::precompute::Ssimulacra2Scratch;
 pub use precompute::{LinearRgbPlanes, Ssimulacra2Reference};
 pub use spatial::{Ssimulacra2Maps, Ssimulacra2ScaleMaps};
 pub use strip::{HALO_ROWS_DEFAULT, MIN_STRIP_HEIGHT, StripConfig};
-pub use zenpixels::{PixelBuffer, PixelDescriptor, PixelSlice, TransferFunction};
+pub use zenpixels::{PixelBuf, PixelFormat, PixelView, Transfer};
 
 // sRGB→linear for callers: use `linear_srgb::default::*` directly.
 
@@ -188,7 +188,7 @@ pub enum Ssimulacra2Error {
     #[error("Invalid configuration: {0}")]
     InvalidConfiguration(&'static str),
 
-    /// An input [`crate::PixelSlice`]'s descriptor declares
+    /// An input [`crate::PixelView`]'s descriptor declares
     /// an unsupported transfer, primaries, signal range or pixel layout.
     /// Native PQ/HLG and supported linear HDR descriptors are accepted.
     #[error("Unsupported input: {0}")]
@@ -238,14 +238,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Applications should apply their own resource limits before scoring.
 pub const MAX_IMAGE_PIXELS: usize = 16_384 * 16_384;
 
-/// Computes the SSIMULACRA2 score from two [`PixelSlice`]s —
+/// Computes the SSIMULACRA2 score from two [`PixelView`]s —
 /// borrowed, self-describing views over pixel bytes (stride, format,
 /// transfer, primaries, and alpha all live in the descriptor).
 ///
-/// Wrap raw buffers with `PixelSlice::new(bytes, w, h, stride, descriptor)`;
-/// `imgref`/`rgb`-crate images convert via `PixelSlice::from` (the
-/// `imgref` feature forwards to `zenpixels/imgref`); `PixelBuffer`
-/// callers pass `&buf.as_slice()`.
+/// Wrap raw buffers with `PixelView::new(bytes, w, h, stride, descriptor)`;
+/// `imgref`/`rgb`-crate images convert via `PixelView::from_imgref` with an explicit color space (the
+/// `imgref` feature forwards to `zenpixels/imgref`); `PixelBuf`
+/// callers pass `&buf.as_view()`.
 ///
 /// # Color space conventions
 /// The descriptor declares transfer function and primaries explicitly.
@@ -255,19 +255,19 @@ pub const MAX_IMAGE_PIXELS: usize = 16_384 * 16_384;
 ///
 /// # Example
 /// ```
-/// use fast_ssim2::{compute_ssimulacra2, PixelDescriptor, PixelSlice};
+/// use fast_ssim2::{compute_ssimulacra2, PixelFormat, PixelView};
 /// # let (w, h) = (8u32, 8u32);
 /// # let rgb = vec![128; 8 * 8 * 3];
 /// # let rgb2 = rgb.clone();
 ///
-/// let source = PixelSlice::new(&rgb, w, h, w as usize * 3, PixelDescriptor::RGB8_SRGB)?;
-/// let distorted = PixelSlice::new(&rgb2, w, h, w as usize * 3, PixelDescriptor::RGB8_SRGB)?;
+/// let source = PixelView::new(&rgb, w, h, w as usize * 3, PixelFormat::RGB8_SRGB)?;
+/// let distorted = PixelView::new(&rgb2, w, h, w as usize * 3, PixelFormat::RGB8_SRGB)?;
 /// let score = compute_ssimulacra2(&source, &distorted)?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn compute_ssimulacra2(
-    source: &zenpixels::PixelSlice<'_>,
-    distorted: &zenpixels::PixelSlice<'_>,
+    source: &zenpixels::PixelView<'_>,
+    distorted: &zenpixels::PixelView<'_>,
 ) -> Result<f64, Ssimulacra2Error> {
     compute_ssimulacra2_with_config(source, distorted, &Ssimulacra2Config::default())
 }
@@ -282,8 +282,8 @@ pub fn compute_ssimulacra2(
 /// Use [`crate::Ssimulacra2Config::strips`] for default strip options,
 /// or compose options with [`crate::Ssimulacra2Config::with_strip`].
 pub fn compute_ssimulacra2_with_config(
-    source: &zenpixels::PixelSlice<'_>,
-    distorted: &zenpixels::PixelSlice<'_>,
+    source: &zenpixels::PixelView<'_>,
+    distorted: &zenpixels::PixelView<'_>,
     config: &Ssimulacra2Config<'_>,
 ) -> Result<f64, Ssimulacra2Error> {
     validate_pair(source, distorted)?;
@@ -306,8 +306,8 @@ pub fn compute_ssimulacra2_with_config(
 /// # Errors
 /// As [`compute_ssimulacra2`].
 pub fn compute_ssimulacra2_maps(
-    source: &zenpixels::PixelSlice<'_>,
-    distorted: &zenpixels::PixelSlice<'_>,
+    source: &zenpixels::PixelView<'_>,
+    distorted: &zenpixels::PixelView<'_>,
 ) -> Result<Ssimulacra2Maps, Ssimulacra2Error> {
     compute_ssimulacra2_maps_with_config(source, distorted, &Ssimulacra2Config::default())
 }
@@ -324,8 +324,8 @@ pub fn compute_ssimulacra2_maps(
 /// [`Ssimulacra2Error::InvalidConfiguration`] for strip evaluation, which
 /// never holds a whole scale's planes at once.
 pub fn compute_ssimulacra2_maps_with_config(
-    source: &zenpixels::PixelSlice<'_>,
-    distorted: &zenpixels::PixelSlice<'_>,
+    source: &zenpixels::PixelView<'_>,
+    distorted: &zenpixels::PixelView<'_>,
     config: &Ssimulacra2Config<'_>,
 ) -> Result<Ssimulacra2Maps, Ssimulacra2Error> {
     validate_pair(source, distorted)?;
@@ -345,7 +345,7 @@ pub fn compute_ssimulacra2_maps_with_config(
                 scales,
                 alpha_background,
                 width: source.width() as usize,
-                height: source.rows() as usize,
+                height: source.height() as usize,
             })
         })
     })
@@ -355,8 +355,8 @@ pub fn compute_ssimulacra2_maps_with_config(
 /// replaced by **PU21** perceptual encoding of absolute luminance (cd/m²).
 ///
 /// Accepted inputs:
-/// - `TransferFunction::Linear` f32 — pixels are absolute nits.
-/// - `TransferFunction::Pq`/`Hlg` (u8/u16/f32) — EOTF-decoded to nits
+/// - `Transfer::Linear` f32 — pixels are absolute nits.
+/// - `Transfer::Pq`/`Hlg` (u8/u16/f32) — EOTF-decoded to nits
 ///   internally (PQ: ST 2084 → 0–10 000 cd/m²; HLG: inverse-OETF +
 ///   system-gamma 1.2 OOTF on a 1000 cd/m² reference display).
 ///
@@ -370,8 +370,8 @@ pub fn compute_ssimulacra2_maps_with_config(
     note = "PU21 scoring is deprecated. Native HDR uses compute_ssimulacra2 without hdr-pu; PU21 and native scores are not interchangeable."
 )]
 pub fn compute_ssimulacra2_pu(
-    source: &zenpixels::PixelSlice<'_>,
-    distorted: &zenpixels::PixelSlice<'_>,
+    source: &zenpixels::PixelView<'_>,
+    distorted: &zenpixels::PixelView<'_>,
 ) -> Result<f64, Ssimulacra2Error> {
     compute_ssimulacra2_pu_impl(source, distorted, &Ssimulacra2Config::default())
 }
@@ -383,8 +383,8 @@ pub fn compute_ssimulacra2_pu(
     note = "PU21 scoring is deprecated. Native HDR uses compute_ssimulacra2_with_config without hdr-pu; PU21 and native scores are not interchangeable."
 )]
 pub fn compute_ssimulacra2_pu_with_config(
-    source: &zenpixels::PixelSlice<'_>,
-    distorted: &zenpixels::PixelSlice<'_>,
+    source: &zenpixels::PixelView<'_>,
+    distorted: &zenpixels::PixelView<'_>,
     config: &Ssimulacra2Config<'_>,
 ) -> Result<f64, Ssimulacra2Error> {
     compute_ssimulacra2_pu_impl(source, distorted, config)
@@ -392,8 +392,8 @@ pub fn compute_ssimulacra2_pu_with_config(
 
 #[cfg(feature = "hdr-pu")]
 fn compute_ssimulacra2_pu_impl(
-    source: &zenpixels::PixelSlice<'_>,
-    distorted: &zenpixels::PixelSlice<'_>,
+    source: &zenpixels::PixelView<'_>,
+    distorted: &zenpixels::PixelView<'_>,
     config: &Ssimulacra2Config<'_>,
 ) -> Result<f64, Ssimulacra2Error> {
     validate_pair(source, distorted)?;
@@ -408,8 +408,8 @@ fn compute_ssimulacra2_pu_impl(
     let kernel = pipeline::Kernel::from_impl(config.impl_type);
     let p1 = source::funnel_nits(source)?;
     let p2 = source::funnel_nits(distorted)?;
-    let (w1, h1) = p1.dims();
-    let (w2, h2) = p2.dims();
+    let (w1, h1) = (p1.width, p1.height);
+    let (w2, h2) = (p2.width, p2.height);
     if w1 != w2 || h1 != h2 {
         return Err(Ssimulacra2Error::NonMatchingImageDimensions);
     }
@@ -419,12 +419,12 @@ fn compute_ssimulacra2_pu_impl(
     };
     // Alpha: composite onto the SDR dark/light-equivalent backgrounds
     // (20 / 200 cd/m²), mirroring the encoded path's 0.1/0.9 convention.
-    let has_alpha = prepared_has_alpha(&p1) || prepared_has_alpha(&p2);
+    let has_alpha = p1.alpha.is_some() || p2.alpha.is_some();
     let once = |bg: f32| -> Result<f64, Ssimulacra2Error> {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-        let mut a = linearize_nits(&p1, bg);
+        let mut a = composite_linear(&p1.planes, p1.alpha.as_deref(), bg);
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-        let mut b = linearize_nits(&p2, bg);
+        let mut b = composite_linear(&p2.planes, p2.alpha.as_deref(), bg);
         let (w, h) = if w1 < 8 || h1 < 8 {
             let (pw, ph) = (w1.max(8), h1.max(8));
             a = pad_planes(a, w1, h1, pw, ph);
@@ -443,23 +443,16 @@ fn compute_ssimulacra2_pu_impl(
 }
 
 fn validate_pair(
-    source: &PixelSlice<'_>,
-    distorted: &PixelSlice<'_>,
+    source: &PixelView<'_>,
+    distorted: &PixelView<'_>,
 ) -> Result<(), Ssimulacra2Error> {
-    if source.width() != distorted.width() || source.rows() != distorted.rows() {
+    if source.width() != distorted.width() || source.height() != distorted.height() {
         return Err(Ssimulacra2Error::NonMatchingImageDimensions);
     }
     Ok(())
 }
 
 #[cfg(feature = "hdr-pu")]
-fn linearize_nits(p: &source::PreparedInput, background_nits: f32) -> [Vec<f32>; 3] {
-    let source::PreparedInput::Linear { planes, alpha, .. } = p else {
-        unreachable!("the HDR funnel produces linear nits")
-    };
-    composite_linear(planes, alpha.as_deref(), background_nits)
-}
-
 fn composite_linear(
     planes: &[Vec<f32>; 3],
     alpha: Option<&[f32]>,
@@ -477,51 +470,6 @@ fn composite_linear(
     }
 }
 
-/// Rows between `stop` polls in [`composite_linear_stop`]'s per-channel
-/// premultiply pass — the check stays out of the per-pixel map.
-const COMPOSITE_STOP_ROWS: usize = 64;
-
-/// [`composite_linear`] with cooperative cancellation — row-chunked
-/// (`width`-sized slices), so the inner map still vectorizes.
-fn composite_linear_stop(
-    planes: &[Vec<f32>; 3],
-    alpha: Option<&[f32]>,
-    background: f32,
-    width: usize,
-    stop: &dyn enough::Stop,
-) -> Result<[Vec<f32>; 3], enough::StopReason> {
-    if !stop.may_stop() {
-        return Ok(composite_linear(planes, alpha, background));
-    }
-    let stop = stop.may_stop().then_some(stop);
-    match alpha {
-        None => Ok(planes.clone()),
-        Some(alpha) => {
-            let mut out = [Vec::new(), Vec::new(), Vec::new()];
-            for (c, channel) in planes.iter().enumerate() {
-                if width == 0 || channel.len() % width != 0 || channel.len() > alpha.len() {
-                    // Degenerate geometry — keep the non-stop path's
-                    // zip-truncation semantics.
-                    return Ok(composite_linear(planes, Some(alpha), background));
-                }
-                let mut dst = Vec::with_capacity(channel.len());
-                for (r, row) in channel.chunks_exact(width).enumerate() {
-                    if r & (COMPOSITE_STOP_ROWS - 1) == 0 {
-                        stop.check()?;
-                    }
-                    dst.extend(
-                        row.iter()
-                            .zip(&alpha[r * width..])
-                            .map(|(&value, &a)| a * value + (1.0 - a) * background),
-                    );
-                }
-                out[c] = dst;
-            }
-            Ok(out)
-        }
-    }
-}
-
 /// Core pair-scoring entry: the reference SSIMULACRA2.1 pipeline
 /// reproduced bit-for-bit.
 ///
@@ -529,8 +477,8 @@ fn composite_linear_stop(
 /// LUTs; already-linear inputs are used as-is (the reference binary
 /// never sees such inputs, so bit-exactness there is undefined).
 fn compute_pair(
-    source: &zenpixels::PixelSlice<'_>,
-    distorted: &zenpixels::PixelSlice<'_>,
+    source: &zenpixels::PixelView<'_>,
+    distorted: &zenpixels::PixelView<'_>,
     kernel: pipeline::Kernel,
     stop: &dyn enough::Stop,
 ) -> Result<f64, Ssimulacra2Error> {
@@ -542,27 +490,15 @@ type PairMaps = (Vec<Ssimulacra2ScaleMaps>, Option<f32>);
 
 /// [`compute_pair`], also returning the per-scale maps when `with_maps`.
 fn compute_pair_impl(
-    source: &zenpixels::PixelSlice<'_>,
-    distorted: &zenpixels::PixelSlice<'_>,
+    source: &zenpixels::PixelView<'_>,
+    distorted: &zenpixels::PixelView<'_>,
     kernel: pipeline::Kernel,
     stop: &dyn enough::Stop,
     with_maps: bool,
 ) -> Result<(f64, Option<PairMaps>), Ssimulacra2Error> {
-    use source::PreparedInput;
-
     let stop = stop.may_stop().then_some(stop);
-    let p1 = source::funnel(source)?;
-    let p2 = source::funnel(distorted)?;
-
-    if let (PreparedInput::Encoded(e1), PreparedInput::Encoded(e2)) = (&p1, &p2) {
-        // Sub-8px inputs: the reference binary refuses them, but the
-        // crate's `compute_ssimulacra2` contract scores down to 1×1 via
-        // mirror padding — apply it on encoded planes (per-pixel LUT ⇒
-        // identical to padding post-linearization, and stays U8-exact).
-        let q1 = e1.reflect_padded(8);
-        let q2 = e2.reflect_padded(8);
-        return pipeline::compute_encoded_impl(&q1, &q2, kernel, &stop, with_maps);
-    }
+    let p1 = source::validate_input(source)?;
+    let p2 = source::validate_input(distorted)?;
 
     let (w1, h1) = p1.dims();
     let (w2, h2) = p2.dims();
@@ -570,10 +506,7 @@ fn compute_pair_impl(
         return Err(Ssimulacra2Error::NonMatchingImageDimensions);
     }
 
-    let has_alpha = prepared_has_alpha(&p1) || prepared_has_alpha(&p2);
-
-    // Linear-side mirror padding to the 8px pyramid floor (crate contract;
-    // the reference binary refuses such inputs — padding is our extension).
+    let has_alpha = p1.has_alpha() || p2.has_alpha();
     let (pw, ph) = (w1.max(8), h1.max(8));
     let opts = pipeline::Opts {
         kernel,
@@ -582,23 +515,16 @@ fn compute_pair_impl(
 
     // Reference alpha compositing: min over two backgrounds (0.1 / 0.9
     // input-domain values, before transfer decoding and gamut conversion).
-    let eval = |bg: f32,
-                p1: &PreparedInput,
-                p2: &PreparedInput|
-     -> Result<(f64, Option<Vec<Ssimulacra2ScaleMaps>>), Ssimulacra2Error> {
+    let eval = |bg: f32| -> Result<(f64, Option<Vec<Ssimulacra2ScaleMaps>>), Ssimulacra2Error> {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-        let l1 = linearize_prepared_stop(p1, bg, &stop).map_err(Ssimulacra2Error::Cancelled)?;
+        let l1 = p1
+            .linearize_stop(bg, true, &stop)
+            .map_err(Ssimulacra2Error::Cancelled)?;
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-        let l2 = linearize_prepared_stop(p2, bg, &stop).map_err(Ssimulacra2Error::Cancelled)?;
+        let l2 = p2
+            .linearize_stop(bg, true, &stop)
+            .map_err(Ssimulacra2Error::Cancelled)?;
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-        let (l1, l2) = if pw != w1 || ph != h1 {
-            (
-                pad_planes(l1, w1, h1, pw, ph),
-                pad_planes(l2, w2, h2, pw, ph),
-            )
-        } else {
-            (l1, l2)
-        };
         let mut sink = with_maps.then(Vec::new);
         let score = pipeline::compute_planar_intensity_impl(
             l1,
@@ -614,61 +540,21 @@ fn compute_pair_impl(
     };
 
     if has_alpha {
-        let (lo, lo_maps) = eval(0.1, &p1, &p2)?;
-        let (hi, hi_maps) = eval(0.9, &p1, &p2)?;
+        let (lo, lo_maps) = eval(0.1)?;
+        let (hi, hi_maps) = eval(0.9)?;
         let score = lo.min(hi);
         Ok((
             score,
             pipeline::pick_alpha_maps(score, lo, lo_maps, hi, hi_maps),
         ))
     } else {
-        let (score, maps) = eval(0.5, &p1, &p2)?;
+        let (score, maps) = eval(0.5)?;
         Ok((score, maps.map(|m| (m, None))))
     }
 }
 
-pub(crate) fn prepared_has_alpha(p: &source::PreparedInput) -> bool {
-    match p {
-        source::PreparedInput::Encoded(e) => e.alpha.is_some(),
-        source::PreparedInput::Native(n) => n.alpha.is_some(),
-        source::PreparedInput::Linear { alpha, .. } => alpha.is_some(),
-    }
-}
-
-/// Linearize a funnelled input: encoded data goes through the reference
-/// LUTs (alpha composited onto `bg` in encoded space). Linear/native inputs
-/// composite in their input domain, then perform any color conversion.
-pub(crate) fn linearize_prepared(p: &source::PreparedInput, _w: usize, bg: f32) -> [Vec<f32>; 3] {
-    match p {
-        source::PreparedInput::Encoded(e) => pipeline::linearize(e, bg),
-        source::PreparedInput::Native(n) => n
-            .linearize(bg, &enough::Unstoppable)
-            .unwrap_or_else(|_| unreachable!()),
-        source::PreparedInput::Linear { planes, alpha, .. } => {
-            composite_linear(planes, alpha.as_deref(), bg)
-        }
-    }
-}
-
-/// [`linearize_prepared`] with cooperative cancellation — the encoded
-/// path polls between row chunks in [`pipeline::linearize_stop`], the
-/// linear path in [`composite_linear_stop`].
-pub(crate) fn linearize_prepared_stop(
-    p: &source::PreparedInput,
-    bg: f32,
-    stop: &dyn enough::Stop,
-) -> Result<[Vec<f32>; 3], enough::StopReason> {
-    match p {
-        source::PreparedInput::Encoded(e) => pipeline::linearize_stop(e, bg, stop),
-        source::PreparedInput::Native(n) => n.linearize(bg, stop),
-        source::PreparedInput::Linear { planes, alpha, .. } => {
-            let (w, _) = p.dims();
-            composite_linear_stop(planes, alpha.as_deref(), bg, w, stop)
-        }
-    }
-}
-
 /// Reflect-101 pad linear planes to `pw × ph` (original at top-left).
+#[cfg(feature = "hdr-pu")]
 pub(crate) fn pad_planes(
     planes: [Vec<f32>; 3],
     w: usize,
@@ -711,38 +597,44 @@ mod tests {
 
     use super::*;
 
-    /// Wrap `&[[f32; 3]]` as an encoded-sRGB `PixelSlice`.
-    fn srgb_f32(data: &[[f32; 3]], w: usize, h: usize) -> zenpixels::PixelSlice<'_> {
-        zenpixels::PixelSlice::new(
+    /// Wrap `&[[f32; 3]]` as an encoded-sRGB `PixelView`.
+    fn srgb_f32(data: &[[f32; 3]], w: usize, h: usize) -> zenpixels::PixelView<'_> {
+        zenpixels::PixelView::new(
             bytemuck::cast_slice(data),
             w as u32,
             h as u32,
             w * 12,
-            zenpixels::PixelDescriptor::RGBF32.with_transfer(zenpixels::TransferFunction::Srgb),
+            zenpixels::PixelFormat::new(
+                zenpixels::SampleLayout::RGBF32,
+                zenpixels::ColorSpace::LINEAR_SRGB,
+            )
+            .unwrap()
+            .with_transfer(zenpixels::Transfer::Srgb)
+            .unwrap(),
         )
         .unwrap()
     }
 
-    /// Wrap `&[[f32; 3]]` as a linear `PixelSlice`.
-    fn lin_f32(data: &[[f32; 3]], w: usize, h: usize) -> zenpixels::PixelSlice<'_> {
-        zenpixels::PixelSlice::new(
+    /// Wrap `&[[f32; 3]]` as a linear `PixelView`.
+    fn lin_f32(data: &[[f32; 3]], w: usize, h: usize) -> zenpixels::PixelView<'_> {
+        zenpixels::PixelView::new(
             bytemuck::cast_slice(data),
             w as u32,
             h as u32,
             w * 12,
-            zenpixels::PixelDescriptor::RGBF32_LINEAR,
+            zenpixels::PixelFormat::RGBF32_LINEAR,
         )
         .unwrap()
     }
 
     /// Wrap `&[[u8; 3]]` as `RGB8_SRGB`.
-    fn rgb8_slice(data: &[[u8; 3]], w: usize, h: usize) -> zenpixels::PixelSlice<'_> {
-        zenpixels::PixelSlice::new(
+    fn rgb8_slice(data: &[[u8; 3]], w: usize, h: usize) -> zenpixels::PixelView<'_> {
+        zenpixels::PixelView::new(
             bytemuck::cast_slice(data),
             w as u32,
             h as u32,
             w * 3,
-            zenpixels::PixelDescriptor::RGB8_SRGB,
+            zenpixels::PixelFormat::RGB8_SRGB,
         )
         .unwrap()
     }

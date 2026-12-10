@@ -15,6 +15,7 @@ env:
 
 jobs:
   build:
+    if: github.repository_owner == 'imazen'
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +80,7 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: github.repository_owner == 'imazen'
     needs: build
     runs-on: ubuntu-latest
     permissions:

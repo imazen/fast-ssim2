@@ -131,7 +131,9 @@ fn calc_score<S: Pixel, D: Pixel, E: Decoder, F: Decoder>(
     verbose: bool,
 ) -> Option<(usize, f64)> {
     let (frame_idx, (src_frame, dst_frame)) = {
-        let mut guard = mtx.lock().unwrap();
+        let mut guard = mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let distance_to_next = guard.next_frame - guard.current_frame;
 
@@ -169,28 +171,28 @@ fn calc_score<S: Pixel, D: Pixel, E: Decoder, F: Decoder>(
     let src_yuv = Yuv::new(src_frame, *src_yuvcfg).unwrap();
     let dst_yuv = Yuv::new(dst_frame, *dst_yuvcfg).unwrap();
 
-    // YUV → linear RGB via yuvxyb (matrix+transfer+ranging), then the
-    // metric's linear-input path.
-    let conv = |y: &Yuv<u8>| -> zenpixels::PixelBuffer {
-        let lin =
-            yuvxyb::LinearRgb::try_from(y.clone()).expect("Yuv to LinearRgb conversion failed");
-        let (w, h) = (lin.width().get(), lin.height().get());
-        let data = lin.into_data();
-        zenpixels::PixelBuffer::from_vec(
-            bytemuck::cast_slice::<f32, u8>(data.as_flattened()).to_vec(),
-            w as u32,
-            h as u32,
-            zenpixels::PixelDescriptor::RGBF32_LINEAR,
-        )
-        .unwrap()
-    };
-    let (src_lin, dst_lin) = (conv(&src_yuv), conv(&dst_yuv));
+    let src_lin = yuvxyb::LinearRgb::try_from(src_yuv).expect("Yuv to LinearRgb conversion failed");
+    let dst_lin = yuvxyb::LinearRgb::try_from(dst_yuv).expect("Yuv to LinearRgb conversion failed");
+    let src_view = linear_rgb_view(&src_lin);
+    let dst_view = linear_rgb_view(&dst_lin);
 
     Some((
         frame_idx,
-        compute_ssimulacra2(&src_lin.as_slice(), &dst_lin.as_slice())
-            .expect("Failed to calculate ssimulacra2"),
+        compute_ssimulacra2(&src_view, &dst_view).expect("Failed to calculate ssimulacra2"),
     ))
+}
+
+// YUV conversion applies the declared matrix, transfer and range.
+fn linear_rgb_view(linear: &yuvxyb::LinearRgb) -> zenpixels::PixelView<'_> {
+    let (width, height) = (linear.width(), linear.height());
+    zenpixels::PixelView::new(
+        bytemuck::cast_slice::<f32, u8>(linear.data().as_flattened()),
+        width as u32,
+        height as u32,
+        width * 12,
+        zenpixels::PixelFormat::RGBF32_LINEAR,
+    )
+    .unwrap()
 }
 
 #[allow(clippy::too_many_arguments)]

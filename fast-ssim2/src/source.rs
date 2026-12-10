@@ -1,51 +1,108 @@
-//! Input funnel: a [`zenpixels::PixelSlice`] (borrowed, self-describing,
-//! strided) becomes either an [`EncodedSrgb`] (quantized/encoded inputs —
-//! u8 takes the reference-captured LUT for bit-exact parity; u16/f32
-//! evaluate the sRGB polynomial) or deinterleaved linear `f32` planes
-//! (already-linear inputs).
+//! Zero-copy input validation and single-pass linearization directly from
+//! [`zenpixels::PixelView`] (packed, strided, or banded).
+//!
+//! Quantized 8-bit opaque sRGB pixels take the reference-captured LUT for
+//! bit-exact parity; u16/f32 sRGB inputs evaluate the sRGB polynomial;
+//! linear-f32 and native HDR descriptors decode directly into linear planes
+//! without materializing intermediate full-image buffers.
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
-use std::borrow::Cow;
-
-use zenpixels::{AlphaMode, PixelFormat, PixelSlice, SignalRange, TransferFunction};
+use enough::Stop;
+use zenpixels::{
+    AlphaMode, ColorSpace, Orientation, PixelView, Primaries, SampleLayout, SignalRange, Transfer,
+};
 
 use crate::Ssimulacra2Error;
-use crate::pipeline::{EncodedData, EncodedSrgb};
+use crate::pipeline::lut8::LINEAR_LUT_U8;
 
 mod native_hdr;
 mod native_hdr_pow;
 
-/// Result of [`funnel`] — the encoded path preserves the original bytes
-/// (LUT-exact); the linear path holds premultiplied-ready planes.
-pub(crate) enum PreparedInput {
-    /// Encoded sRGB quantized/f32-on-grid input → reference LUT path.
-    Encoded(EncodedSrgb),
-    /// Native reference color conversion, retaining the intensity target.
-    Native(native_hdr::NativeInput),
-    /// Already-linear input — planes + optional straight-alpha plane.
-    Linear {
-        planes: [Vec<f32>; 3],
-        alpha: Option<Vec<f32>>,
-        width: usize,
-        height: usize,
-    },
+/// Rows between cooperative cancellation polls during input linearization.
+const LINEARIZE_STOP_ROWS: usize = 64;
+
+/// Validated, zero-copy reference to a caller's [`PixelView`].
+pub(crate) enum ValidatedInput<'a> {
+    /// SDR encoded sRGB or linear-f32 BT.709 / grayscale input.
+    Sdr(SdrView<'a>),
+    /// Native reference HDR / wide-gamut / anchored linear input.
+    Native(native_hdr::NativeView<'a>),
 }
 
-impl PreparedInput {
-    /// (width, height) of the source, pre-padding.
+/// Validated SDR pixel view ready for direct row-wise linearization.
+pub(crate) struct SdrView<'a> {
+    view: &'a PixelView<'a>,
+    width: usize,
+    height: usize,
+    layout: SampleLayout,
+    transfer: Transfer,
+    has_alpha: bool,
+    premult: bool,
+}
+
+impl<'a> ValidatedInput<'a> {
+    /// Original (width, height) before any sub-8px reflect padding.
+    #[inline]
     pub(crate) fn dims(&self) -> (usize, usize) {
         match self {
-            Self::Encoded(e) => (e.width, e.height),
+            Self::Sdr(s) => (s.width, s.height),
             Self::Native(n) => (n.width, n.height),
-            Self::Linear { width, height, .. } => (*width, *height),
         }
     }
 
+    #[inline]
+    pub(crate) fn has_alpha(&self) -> bool {
+        match self {
+            Self::Sdr(s) => s.has_alpha,
+            Self::Native(n) => n.has_alpha,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_native_hdr(&self) -> bool {
+        matches!(self, Self::Native(_))
+    }
+
+    #[inline]
     pub(crate) fn intensity_target(&self) -> f32 {
         match self {
+            Self::Sdr(_) => 255.0,
             Self::Native(n) => n.intensity_target,
-            _ => 255.0,
         }
+    }
+
+    /// Linearize the whole image (reflect-101 padded to at least 8×8 when
+    /// `pad_to_8` is true) directly into `[Vec<f32>; 3]` with no intermediate
+    /// whole-image buffer.
+    pub(crate) fn linearize_stop(
+        &self,
+        bg: f32,
+        pad_to_8: bool,
+        stop: &dyn enough::Stop,
+    ) -> Result<[Vec<f32>; 3], enough::StopReason> {
+        match self {
+            Self::Sdr(s) => {
+                let oh = if pad_to_8 { s.height.max(8) } else { s.height };
+                s.linearize_rows_stop(0, oh, bg, pad_to_8, stop)
+            }
+            Self::Native(n) => n.linearize(bg, pad_to_8, stop),
+        }
+    }
+
+    /// Linearize rows `[y0, y1)` of an SDR view directly from the caller's
+    /// `PixelView` (used by bounded-memory strip evaluation).
+    pub(crate) fn linearize_sdr_rows(
+        &self,
+        y0: usize,
+        y1: usize,
+        bg: f32,
+        pad_to_8: bool,
+    ) -> [Vec<f32>; 3] {
+        let Self::Sdr(s) = self else {
+            unreachable!("strip evaluation rejects native HDR inputs")
+        };
+        s.linearize_rows_stop(y0, y1, bg, pad_to_8, &enough::Unstoppable)
+            .unwrap_or_else(|_| unreachable!("Unstoppable never stops"))
     }
 }
 
@@ -72,459 +129,519 @@ pub(crate) fn checked_dimensions(w: usize, h: usize) -> Result<usize, Ssimulacra
     Ok(npix)
 }
 
-fn validate_alpha_layout(slice: &PixelSlice<'_>) -> Result<(), Ssimulacra2Error> {
-    let desc = slice.descriptor();
-    if matches!(
-        desc.alpha,
-        Some(AlphaMode::Straight | AlphaMode::Premultiplied)
-    ) && matches!(
-        desc.format,
-        PixelFormat::Rgb8
-            | PixelFormat::Rgb16
-            | PixelFormat::RgbF32
-            | PixelFormat::Gray8
-            | PixelFormat::Gray16
-            | PixelFormat::GrayF32
-    ) {
+fn validate_view(view: &PixelView<'_>) -> Result<(), Ssimulacra2Error> {
+    if view.orientation() != Orientation::Identity {
         return Err(Ssimulacra2Error::UnsupportedInput(
-            "alpha semantics require a stored alpha channel",
+            "apply orientation before scoring",
+        ));
+    }
+    if matches!(view.format().transfer(), Some(Transfer::Hlg(mode)) if mode != zenpixels::HlgMode::Scene)
+    {
+        return Err(Ssimulacra2Error::UnsupportedInput(
+            "native HLG scoring requires scene-referred input",
         ));
     }
     Ok(())
 }
 
-/// Interpret `slice` per its [`PixelDescriptor`], materializing the
-/// planes the pipeline needs. See the crate docs for which descriptors
-/// are rejected. Native PQ/HLG and supported linear HDR descriptors use the
-/// reference color conversion; the encoded sRGB path keeps its captured LUT.
-pub(crate) fn funnel(slice: &PixelSlice<'_>) -> Result<PreparedInput, Ssimulacra2Error> {
-    let desc = slice.descriptor();
-    let (w, h) = (slice.width() as usize, slice.rows() as usize);
-    let npix = checked_dimensions(w, h)?;
+struct ColorInfo {
+    primaries: Option<Primaries>,
+    transfer: Transfer,
+    range: SignalRange,
+    alpha: AlphaMode,
+    diffuse_white: Option<zenpixels::DiffuseWhite>,
+}
 
-    if matches!(desc.transfer, TransferFunction::Pq | TransferFunction::Hlg)
-        || (desc.transfer == TransferFunction::Linear
-            && (desc.primaries != zenpixels::ColorPrimaries::Bt709
-                || slice
-                    .color_context()
-                    .is_some_and(|c| c.diffuse_white.is_some())))
-    {
-        return native_hdr::NativeInput::new(slice).map(PreparedInput::Native);
+/// Extract validated RGB/Gray color semantics explicitly, refusing custom
+/// primaries, ICC, XYZ, Oklab, CMYK, and untagged color spaces rather than
+/// silently assuming BT.709.
+fn extract_rgb_or_gray_color(color: &ColorSpace) -> Result<ColorInfo, Ssimulacra2Error> {
+    match *color {
+        ColorSpace::Rgb {
+            primaries,
+            transfer,
+            range,
+            alpha,
+            diffuse_white,
+            ..
+        } => Ok(ColorInfo {
+            primaries: Some(primaries),
+            transfer,
+            range,
+            alpha,
+            diffuse_white,
+        }),
+        ColorSpace::Gray {
+            transfer,
+            range,
+            alpha,
+            diffuse_white,
+            ..
+        } => Ok(ColorInfo {
+            primaries: None,
+            transfer,
+            range,
+            alpha,
+            diffuse_white,
+        }),
+        ColorSpace::RgbCustom { .. } => Err(Ssimulacra2Error::UnsupportedInput(
+            "custom primaries are not supported — gamut-convert via zenpixels-convert first",
+        )),
+        _ => Err(Ssimulacra2Error::UnsupportedInput(
+            "unsupported color space — convert to RGB or Gray via zenpixels-convert first",
+        )),
     }
-    validate_alpha_layout(slice)?;
+}
+
+/// Validate `slice` per its [`zenpixels::PixelFormat`] without allocating or
+/// copying any pixel data.
+pub(crate) fn validate_input<'a>(
+    slice: &'a PixelView<'a>,
+) -> Result<ValidatedInput<'a>, Ssimulacra2Error> {
+    validate_view(slice)?;
+    let desc = slice.format();
+    let (w, h) = (slice.width() as usize, slice.height() as usize);
+    checked_dimensions(w, h)?;
+
+    let ColorInfo {
+        primaries: primaries_opt,
+        transfer,
+        range,
+        alpha,
+        diffuse_white,
+    } = extract_rgb_or_gray_color(desc.color())?;
+
+    if matches!(transfer, Transfer::Pq | Transfer::Hlg(_))
+        || (transfer == Transfer::Linear
+            && (primaries_opt.is_some_and(|p| p != Primaries::Bt709) || diffuse_white.is_some()))
+    {
+        if range != SignalRange::Full {
+            return Err(Ssimulacra2Error::UnsupportedInput(
+                "native HDR requires full signal range",
+            ));
+        }
+        let primaries = primaries_opt.unwrap_or(Primaries::Bt709);
+        return native_hdr::NativeView::new(slice, primaries, transfer, alpha, diffuse_white)
+            .map(ValidatedInput::Native);
+    }
 
     // Descriptor gates — reject what the SDR metric can't honestly score.
-    match desc.transfer {
-        TransferFunction::Srgb => {}
-        TransferFunction::Linear => {
+    match transfer {
+        Transfer::Srgb => {
+            if diffuse_white.is_some() {
+                return Err(Ssimulacra2Error::UnsupportedInput(
+                    "custom diffuse white is not supported on sRGB inputs — convert to linear HDR first",
+                ));
+            }
+        }
+        Transfer::Linear => {
             if !matches!(
-                desc.format,
-                PixelFormat::RgbaF32
-                    | PixelFormat::RgbF32
-                    | PixelFormat::GrayF32
-                    | PixelFormat::GrayAF32
+                desc.layout(),
+                SampleLayout::RGBAF32
+                    | SampleLayout::RGBF32
+                    | SampleLayout::GRAYF32
+                    | SampleLayout::GRAYAF32
             ) {
                 return Err(Ssimulacra2Error::UnsupportedInput(
                     "linear transfer requires an f32 format",
                 ));
             }
         }
-        TransferFunction::Pq | TransferFunction::Hlg => {
-            return Err(Ssimulacra2Error::UnsupportedInput(
-                "HDR transfers (PQ, HLG) — convert via zenpixels-convert first",
-            ));
-        }
-        TransferFunction::Bt709 | TransferFunction::Gamma22 => {
+        Transfer::Bt709 | Transfer::Gamma22 => {
             return Err(Ssimulacra2Error::UnsupportedInput(
                 "non-sRGB encoded transfer — the LUT is sRGB-shaped; convert upstream",
             ));
         }
         _ => {
             return Err(Ssimulacra2Error::UnsupportedInput(
-                "unknown transfer — state it explicitly (e.g. RGB8_SRGB) so                  the bytes aren't silently misread",
+                "unknown transfer — state it explicitly (e.g. RGB8_SRGB) so the bytes aren't silently misread",
             ));
         }
     }
-    if desc.primaries != zenpixels::ColorPrimaries::Bt709 {
+    if primaries_opt.is_some_and(|p| p != Primaries::Bt709) {
         return Err(Ssimulacra2Error::UnsupportedInput(
             "non-BT.709 primaries — gamut-convert via zenpixels-convert first",
         ));
     }
-    if desc.signal_range != SignalRange::Full {
+    if range != SignalRange::Full {
         return Err(Ssimulacra2Error::UnsupportedInput(
             "narrow/limited signal range — expand to full range upstream",
         ));
     }
 
-    // Premultiplied alpha is un-multiplied into an owned buffer; every
-    // other layout is consumed borrowed (zero-copy).
-    let data: Cow<'_, [u8]> = if matches!(desc.alpha, Some(AlphaMode::Premultiplied)) {
-        Cow::Owned(unpremultiply(slice))
-    } else {
-        Cow::Borrowed(slice.as_strided_bytes())
-    };
-    let stride = slice.stride();
-    let premult_alpha = matches!(
-        desc.alpha,
-        Some(AlphaMode::Straight) | Some(AlphaMode::Premultiplied)
+    let layout = desc.layout();
+    let supported = matches!(
+        (layout, transfer),
+        (
+            SampleLayout::RGB8
+                | SampleLayout::RGBA8
+                | SampleLayout::RGBX8
+                | SampleLayout::BGRA8
+                | SampleLayout::BGRX8
+                | SampleLayout::GRAY8
+                | SampleLayout::RGB16
+                | SampleLayout::RGBA16
+                | SampleLayout::GRAY16
+                | SampleLayout::RGBF32
+                | SampleLayout::RGBAF32,
+            Transfer::Srgb,
+        ) | (
+            SampleLayout::RGBF32
+                | SampleLayout::RGBAF32
+                | SampleLayout::GRAYF32
+                | SampleLayout::GRAYAF32,
+            Transfer::Linear,
+        )
     );
+    if !supported {
+        return Err(Ssimulacra2Error::UnsupportedInput(
+            "unsupported pixel format for SSIMULACRA2 — RGB/RGBA/BGRA/Gray \
+             in u8/u16/f32-sRGB or f32-linear only",
+        ));
+    }
 
-    let f32_alpha_of = |data: &[u8], stride: usize, bpp: usize| -> Vec<f32> {
-        let mut a = Vec::with_capacity(npix);
-        for y in 0..h {
-            let row = &data[y * stride..];
-            for px in row[..w * bpp].chunks_exact(bpp) {
-                a.push(f32::from_ne_bytes([px[12], px[13], px[14], px[15]]));
-            }
-        }
-        a
-    };
-
-    Ok(match (desc.format, desc.transfer) {
-        // ---------------------------------------------------- encoded u8
-        (PixelFormat::Rgb8, _) => {
-            let mut rgb = Vec::with_capacity(npix * 3);
-            for y in 0..h {
-                let row = &data[y * stride..];
-                rgb.extend_from_slice(&row[..w * 3]);
-            }
-            PreparedInput::Encoded(EncodedSrgb {
-                width: w,
-                height: h,
-                data: EncodedData::U8(rgb),
-                alpha: None,
-            })
-        }
-        (PixelFormat::Rgba8, _) | (PixelFormat::Rgbx8, _) => {
-            let mut rgb = Vec::with_capacity(npix * 3);
-            let mut alpha = premult_alpha.then(|| Vec::with_capacity(npix));
-            for y in 0..h {
-                let row = &data[y * stride..];
-                for px in row[..w * 4].chunks_exact(4) {
-                    rgb.extend_from_slice(&px[..3]);
-                    if let Some(a) = alpha.as_mut() {
-                        a.push(px[3] as f32 * (1.0 / 255.0));
-                    }
-                }
-            }
-            PreparedInput::Encoded(EncodedSrgb {
-                width: w,
-                height: h,
-                data: EncodedData::U8(rgb),
-                alpha,
-            })
-        }
-        (PixelFormat::Bgra8, _) | (PixelFormat::Bgrx8, _) => {
-            let mut rgb = Vec::with_capacity(npix * 3);
-            let mut alpha = premult_alpha.then(|| Vec::with_capacity(npix));
-            for y in 0..h {
-                let row = &data[y * stride..];
-                for px in row[..w * 4].chunks_exact(4) {
-                    rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-                    if let Some(a) = alpha.as_mut() {
-                        a.push(px[3] as f32 * (1.0 / 255.0));
-                    }
-                }
-            }
-            PreparedInput::Encoded(EncodedSrgb {
-                width: w,
-                height: h,
-                data: EncodedData::U8(rgb),
-                alpha,
-            })
-        }
-        (PixelFormat::Gray8, _) => {
-            let mut g = Vec::with_capacity(npix);
-            for y in 0..h {
-                let row = &data[y * stride..];
-                g.extend_from_slice(&row[..w]);
-            }
-            PreparedInput::Encoded(EncodedSrgb {
-                width: w,
-                height: h,
-                data: EncodedData::U8(g.into_iter().flat_map(|v| [v; 3]).collect()),
-                alpha: None,
-            })
-        }
-        // --------------------------------------------------- encoded u16
-        (PixelFormat::Rgb16, _) => {
-            let mut rgb = Vec::with_capacity(npix * 3);
-            for y in 0..h {
-                let row = &data[y * stride..];
-                for c in row[..w * 6].chunks_exact(2) {
-                    rgb.push(u16::from_ne_bytes([c[0], c[1]]));
-                }
-            }
-            PreparedInput::Encoded(EncodedSrgb {
-                width: w,
-                height: h,
-                data: EncodedData::U16(rgb),
-                alpha: None,
-            })
-        }
-        (PixelFormat::Rgba16, _) => {
-            let mut rgb = Vec::with_capacity(npix * 3);
-            let mut alpha = premult_alpha.then(|| Vec::with_capacity(npix));
-            for y in 0..h {
-                let row = &data[y * stride..];
-                for px in row[..w * 8].chunks_exact(8) {
-                    for c in 0..3 {
-                        rgb.push(u16::from_ne_bytes([px[2 * c], px[2 * c + 1]]));
-                    }
-                    if let Some(a) = alpha.as_mut() {
-                        a.push(u16::from_ne_bytes([px[6], px[7]]) as f32 * (1.0 / 65535.0));
-                    }
-                }
-            }
-            PreparedInput::Encoded(EncodedSrgb {
-                width: w,
-                height: h,
-                data: EncodedData::U16(rgb),
-                alpha,
-            })
-        }
-        (PixelFormat::Gray16, _) => {
-            let mut g = Vec::with_capacity(npix);
-            for y in 0..h {
-                let row = &data[y * stride..];
-                for c in row[..w * 2].chunks_exact(2) {
-                    g.push(u16::from_ne_bytes([c[0], c[1]]));
-                }
-            }
-            PreparedInput::Encoded(EncodedSrgb {
-                width: w,
-                height: h,
-                data: EncodedData::U16(g.into_iter().flat_map(|v| [v; 3]).collect()),
-                alpha: None,
-            })
-        }
-        // -------------------------------------- encoded f32
-        // sRGB-encoded f32 is the *general* path — a rational polynomial
-        // (`linear-srgb`), no grid tricks: encoded-f32 is a marginal input
-        // class (decoders emit integers; linear pipelines emit Linear-f32),
-        // and callers with u8-quantized data get bit-exact results by
-        // handing us u8 directly.
-        (PixelFormat::RgbF32, TransferFunction::Srgb) => {
-            let mut rgb = Vec::with_capacity(npix * 3);
-            for y in 0..h {
-                let row = &data[y * stride..];
-                for c in row[..w * 12].chunks_exact(4) {
-                    rgb.push(f32::from_ne_bytes([c[0], c[1], c[2], c[3]]));
-                }
-            }
-            PreparedInput::Encoded(EncodedSrgb {
-                width: w,
-                height: h,
-                data: EncodedData::F32(rgb),
-                alpha: None,
-            })
-        }
-        (PixelFormat::RgbaF32, TransferFunction::Srgb) => {
-            let mut rgb = Vec::with_capacity(npix * 3);
-            let mut alpha = premult_alpha.then(|| Vec::with_capacity(npix));
-            for y in 0..h {
-                let row = &data[y * stride..];
-                for px in row[..w * 16].chunks_exact(16) {
-                    for c in 0..3 {
-                        rgb.push(f32::from_ne_bytes([
-                            px[4 * c],
-                            px[4 * c + 1],
-                            px[4 * c + 2],
-                            px[4 * c + 3],
-                        ]));
-                    }
-                    if let Some(a) = alpha.as_mut() {
-                        a.push(f32::from_ne_bytes([px[12], px[13], px[14], px[15]]));
-                    }
-                }
-            }
-            PreparedInput::Encoded(EncodedSrgb {
-                width: w,
-                height: h,
-                data: EncodedData::F32(rgb),
-                alpha,
-            })
-        }
-        // ------------------------------------------------- linear f32
-        (PixelFormat::RgbF32, TransferFunction::Linear) => {
-            let mut planes = [
-                Vec::with_capacity(npix),
-                Vec::with_capacity(npix),
-                Vec::with_capacity(npix),
-            ];
-            for y in 0..h {
-                let row = &data[y * stride..];
-                for px in row[..w * 12].chunks_exact(12) {
-                    for (c, ch) in px.chunks_exact(4).enumerate() {
-                        planes[c].push(f32::from_ne_bytes([ch[0], ch[1], ch[2], ch[3]]));
-                    }
-                }
-            }
-            PreparedInput::Linear {
-                planes,
-                alpha: None,
-                width: w,
-                height: h,
-            }
-        }
-        (PixelFormat::RgbaF32, TransferFunction::Linear) => PreparedInput::Linear {
-            planes: {
-                let mut planes = [
-                    Vec::with_capacity(npix),
-                    Vec::with_capacity(npix),
-                    Vec::with_capacity(npix),
-                ];
-                for y in 0..h {
-                    let row = &data[y * stride..];
-                    for px in row[..w * 16].chunks_exact(16) {
-                        for c in 0..3 {
-                            planes[c].push(f32::from_ne_bytes([
-                                px[4 * c],
-                                px[4 * c + 1],
-                                px[4 * c + 2],
-                                px[4 * c + 3],
-                            ]));
-                        }
-                    }
-                }
-                planes
-            },
-            alpha: premult_alpha.then(|| f32_alpha_of(&data, stride, 16)),
-            width: w,
-            height: h,
-        },
-        (PixelFormat::GrayF32, TransferFunction::Linear) => {
-            let mut g = Vec::with_capacity(npix);
-            for y in 0..h {
-                let row = &data[y * stride..];
-                for c in row[..w * 4].chunks_exact(4) {
-                    g.push(f32::from_ne_bytes([c[0], c[1], c[2], c[3]]));
-                }
-            }
-            PreparedInput::Linear {
-                planes: [g.clone(), g.clone(), g],
-                alpha: None,
-                width: w,
-                height: h,
-            }
-        }
-        (PixelFormat::GrayAF32, TransferFunction::Linear) => {
-            let mut g = Vec::with_capacity(npix);
-            let mut a = Vec::with_capacity(npix);
-            for y in 0..h {
-                let row = &data[y * stride..];
-                for px in row[..w * 8].chunks_exact(8) {
-                    g.push(f32::from_ne_bytes([px[0], px[1], px[2], px[3]]));
-                    a.push(f32::from_ne_bytes([px[4], px[5], px[6], px[7]]));
-                }
-            }
-            PreparedInput::Linear {
-                planes: [g.clone(), g.clone(), g],
-                alpha: premult_alpha.then_some(a),
-                width: w,
-                height: h,
-            }
-        }
-        _ => {
-            return Err(Ssimulacra2Error::UnsupportedInput(
-                "unsupported pixel format for SSIMULACRA2 — RGB/RGBA/BGRA/Gray \
-                 in u8/u16/f32-sRGB or f32-linear only",
-            ));
-        }
-    })
+    Ok(ValidatedInput::Sdr(SdrView {
+        view: slice,
+        width: w,
+        height: h,
+        layout,
+        transfer,
+        has_alpha: matches!(alpha, AlphaMode::Straight | AlphaMode::Premultiplied),
+        premult: alpha == AlphaMode::Premultiplied,
+    }))
 }
 
-/// Un-premultiply to straight alpha, native domain (ported from zensim's
-/// zenpixels adapter — quantizes back for integer formats).
-fn unpremultiply(slice: &PixelSlice<'_>) -> Vec<u8> {
-    let (w, h) = (slice.width() as usize, slice.rows() as usize);
-    let stride = slice.stride();
-    let mut out = slice.as_strided_bytes().to_vec();
-    match slice.descriptor().format {
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Rgbx8 | PixelFormat::Bgrx8 => {
-            for y in 0..h {
-                let row_start = y * stride;
-                for x in 0..w {
-                    let off = row_start + x * 4;
-                    let a = out[off + 3];
-                    if a == 0 {
-                        out[off] = 0;
-                        out[off + 1] = 0;
-                        out[off + 2] = 0;
-                    } else if a < 255 {
-                        let inv = 255.0 / a as f32;
-                        for c in 0..3 {
-                            out[off + c] = (out[off + c] as f32 * inv).round().min(255.0) as u8;
-                        }
-                    }
-                }
-            }
-        }
-        PixelFormat::Rgba16 | PixelFormat::GrayA16 => {
-            let bpp = slice.descriptor().format.bytes_per_pixel();
-            let alpha_offset = bpp - 2;
-            for y in 0..h {
-                let row_start = y * stride;
-                for x in 0..w {
-                    let off = row_start + x * bpp;
-                    let a =
-                        u16::from_ne_bytes([out[off + alpha_offset], out[off + alpha_offset + 1]]);
-                    if a == 0 {
-                        out[off..off + alpha_offset].fill(0);
-                    } else if a < 65535 {
-                        let inv = 65535.0 / a as f32;
-                        for c in 0..alpha_offset / 2 {
-                            let co = off + c * 2;
-                            let v = u16::from_ne_bytes([out[co], out[co + 1]]);
-                            let unpremul = (v as f32 * inv).round().min(65535.0) as u16;
-                            out[co..co + 2].copy_from_slice(&unpremul.to_ne_bytes());
-                        }
-                    }
-                }
-            }
-        }
-        PixelFormat::RgbaF32 | PixelFormat::GrayAF32 => {
-            let bpp = slice.descriptor().format.bytes_per_pixel();
-            let alpha_offset = bpp - 4;
-            for y in 0..h {
-                let row_start = y * stride;
-                for x in 0..w {
-                    let off = row_start + x * bpp;
-                    let a = f32::from_ne_bytes([
-                        out[off + alpha_offset],
-                        out[off + alpha_offset + 1],
-                        out[off + alpha_offset + 2],
-                        out[off + alpha_offset + 3],
-                    ]);
-                    if a <= 0.0 {
-                        out[off..off + alpha_offset].fill(0);
-                    } else if a < 1.0 {
-                        let inv = 1.0 / a;
-                        for c in 0..alpha_offset / 4 {
-                            let co = off + c * 4;
-                            let v = f32::from_ne_bytes([
-                                out[co],
-                                out[co + 1],
-                                out[co + 2],
-                                out[co + 3],
-                            ]);
-                            out[co..co + 4].copy_from_slice(&(v * inv).to_ne_bytes());
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
+#[inline]
+pub(crate) fn unpremul_u8(v: u8, a: u8) -> u8 {
+    if a == 0 {
+        0
+    } else if a < 255 {
+        let inv = 255.0 / a as f32;
+        (v as f32 * inv).round().min(255.0) as u8
+    } else {
+        v
     }
-    out
+}
+
+#[inline]
+pub(crate) fn unpremul_u16(v: u16, a: u16) -> u16 {
+    if a == 0 {
+        0
+    } else if a < 65535 {
+        let inv = 65535.0 / a as f32;
+        (v as f32 * inv).round().min(65535.0) as u16
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub(crate) fn unpremul_f32(v: f32, a: f32) -> f32 {
+    if a <= 0.0 {
+        0.0
+    } else if a < 1.0 {
+        v * (1.0 / a)
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn encoded_f32_to_linear(x: f32) -> f32 {
+    crate::input::srgb_to_linear(x.clamp(0.0, 1.0))
+}
+
+#[inline]
+fn read_u16(p: &[u8]) -> u16 {
+    u16::from_ne_bytes([p[0], p[1]])
+}
+
+#[inline]
+fn read_f32(p: &[u8]) -> f32 {
+    f32::from_ne_bytes([p[0], p[1], p[2], p[3]])
+}
+
+impl SdrView<'_> {
+    /// Decode one pixel at `px` into linear `[r, g, b]`, honoring layout,
+    /// transfer, premultiplication, and alpha-background compositing.
+    #[inline]
+    fn decode_pixel(&self, px: &[u8], bg: f32) -> [f32; 3] {
+        match (self.layout, self.transfer) {
+            (SampleLayout::RGB8, Transfer::Srgb) => [
+                LINEAR_LUT_U8[px[0] as usize],
+                LINEAR_LUT_U8[px[1] as usize],
+                LINEAR_LUT_U8[px[2] as usize],
+            ],
+            (
+                SampleLayout::RGBA8
+                | SampleLayout::RGBX8
+                | SampleLayout::BGRA8
+                | SampleLayout::BGRX8,
+                Transfer::Srgb,
+            ) => {
+                let bgr = matches!(self.layout, SampleLayout::BGRA8 | SampleLayout::BGRX8);
+                let (mut r, mut g, mut b) = if bgr {
+                    (px[2], px[1], px[0])
+                } else {
+                    (px[0], px[1], px[2])
+                };
+                if !self.has_alpha {
+                    return [
+                        LINEAR_LUT_U8[r as usize],
+                        LINEAR_LUT_U8[g as usize],
+                        LINEAR_LUT_U8[b as usize],
+                    ];
+                }
+                let a = px[3];
+                if self.premult {
+                    r = unpremul_u8(r, a);
+                    g = unpremul_u8(g, a);
+                    b = unpremul_u8(b, a);
+                }
+                let af = a as f32 * (1.0 / 255.0);
+                if af == 1.0 {
+                    [
+                        LINEAR_LUT_U8[r as usize],
+                        LINEAR_LUT_U8[g as usize],
+                        LINEAR_LUT_U8[b as usize],
+                    ]
+                } else {
+                    let blend = |v: u8| {
+                        encoded_f32_to_linear(af * (v as f32 * (1.0 / 255.0)) + (1.0 - af) * bg)
+                    };
+                    [blend(r), blend(g), blend(b)]
+                }
+            }
+            (SampleLayout::GRAY8, Transfer::Srgb) => [LINEAR_LUT_U8[px[0] as usize]; 3],
+            (SampleLayout::RGB16, Transfer::Srgb) => {
+                let f = |off: usize| {
+                    crate::input::srgb_to_linear(read_u16(&px[off..]) as f32 * (1.0 / 65535.0))
+                };
+                [f(0), f(2), f(4)]
+            }
+            (SampleLayout::RGBA16, Transfer::Srgb) => {
+                let mut r = read_u16(&px[0..]);
+                let mut g = read_u16(&px[2..]);
+                let mut b = read_u16(&px[4..]);
+                if !self.has_alpha {
+                    let f = |v: u16| crate::input::srgb_to_linear(v as f32 * (1.0 / 65535.0));
+                    return [f(r), f(g), f(b)];
+                }
+                let a = read_u16(&px[6..]);
+                if self.premult {
+                    r = unpremul_u16(r, a);
+                    g = unpremul_u16(g, a);
+                    b = unpremul_u16(b, a);
+                }
+                let af = a as f32 * (1.0 / 65535.0);
+                let blend = |v: u16| {
+                    encoded_f32_to_linear(af * (v as f32 * (1.0 / 65535.0)) + (1.0 - af) * bg)
+                };
+                [blend(r), blend(g), blend(b)]
+            }
+            (SampleLayout::GRAY16, Transfer::Srgb) => {
+                let v = crate::input::srgb_to_linear(read_u16(px) as f32 * (1.0 / 65535.0));
+                [v; 3]
+            }
+            (SampleLayout::RGBF32, Transfer::Srgb) => [
+                encoded_f32_to_linear(read_f32(&px[0..])),
+                encoded_f32_to_linear(read_f32(&px[4..])),
+                encoded_f32_to_linear(read_f32(&px[8..])),
+            ],
+            (SampleLayout::RGBAF32, Transfer::Srgb) => {
+                let mut r = read_f32(&px[0..]);
+                let mut g = read_f32(&px[4..]);
+                let mut b = read_f32(&px[8..]);
+                if !self.has_alpha {
+                    return [
+                        encoded_f32_to_linear(r),
+                        encoded_f32_to_linear(g),
+                        encoded_f32_to_linear(b),
+                    ];
+                }
+                let af = read_f32(&px[12..]);
+                if self.premult {
+                    r = unpremul_f32(r, af);
+                    g = unpremul_f32(g, af);
+                    b = unpremul_f32(b, af);
+                }
+                let blend = |v: f32| encoded_f32_to_linear(af * v + (1.0 - af) * bg);
+                [blend(r), blend(g), blend(b)]
+            }
+            (SampleLayout::RGBF32, Transfer::Linear) => {
+                [read_f32(&px[0..]), read_f32(&px[4..]), read_f32(&px[8..])]
+            }
+            (SampleLayout::RGBAF32, Transfer::Linear) => {
+                let mut r = read_f32(&px[0..]);
+                let mut g = read_f32(&px[4..]);
+                let mut b = read_f32(&px[8..]);
+                if !self.has_alpha {
+                    return [r, g, b];
+                }
+                let af = read_f32(&px[12..]);
+                if self.premult {
+                    r = unpremul_f32(r, af);
+                    g = unpremul_f32(g, af);
+                    b = unpremul_f32(b, af);
+                }
+                let blend = |v: f32| af * v + (1.0 - af) * bg;
+                [blend(r), blend(g), blend(b)]
+            }
+            (SampleLayout::GRAYF32, Transfer::Linear) => [read_f32(px); 3],
+            (SampleLayout::GRAYAF32, Transfer::Linear) => {
+                let mut g = read_f32(&px[0..]);
+                if !self.has_alpha {
+                    return [g; 3];
+                }
+                let af = read_f32(&px[4..]);
+                if self.premult {
+                    g = unpremul_f32(g, af);
+                }
+                [af * g + (1.0 - af) * bg; 3]
+            }
+            _ => unreachable!("validated SDR format"),
+        }
+    }
+
+    fn linearize_rows_stop(
+        &self,
+        y0: usize,
+        y1: usize,
+        bg: f32,
+        pad_to_8: bool,
+        stop: &dyn enough::Stop,
+    ) -> Result<[Vec<f32>; 3], enough::StopReason> {
+        let stop = stop.may_stop().then_some(stop);
+        let ow = if pad_to_8 {
+            self.width.max(8)
+        } else {
+            self.width
+        };
+        let rows = y1.saturating_sub(y0);
+        if ow == 0 || rows == 0 {
+            return Ok([Vec::new(), Vec::new(), Vec::new()]);
+        }
+        let n = ow * rows;
+        let mut out = [
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        ];
+        let bpp = self.layout.bytes_per_pixel();
+
+        // Fast path: unpadded width & height (the 99.99% >= 8x8 case).
+        if ow == self.width && y1 <= self.height {
+            match (self.layout, self.transfer, self.has_alpha) {
+                (SampleLayout::RGB8, Transfer::Srgb, false) => {
+                    for (ri, y) in (y0..y1).enumerate() {
+                        if ri & (LINEARIZE_STOP_ROWS - 1) == 0 {
+                            stop.check()?;
+                        }
+                        let row = self.view.row(y as u32);
+                        for px in row[..self.width * 3].chunks_exact(3) {
+                            out[0].push(LINEAR_LUT_U8[px[0] as usize]);
+                            out[1].push(LINEAR_LUT_U8[px[1] as usize]);
+                            out[2].push(LINEAR_LUT_U8[px[2] as usize]);
+                        }
+                    }
+                    return Ok(out);
+                }
+                (SampleLayout::RGBA8 | SampleLayout::RGBX8, Transfer::Srgb, false) => {
+                    for (ri, y) in (y0..y1).enumerate() {
+                        if ri & (LINEARIZE_STOP_ROWS - 1) == 0 {
+                            stop.check()?;
+                        }
+                        let row = self.view.row(y as u32);
+                        for px in row[..self.width * 4].chunks_exact(4) {
+                            out[0].push(LINEAR_LUT_U8[px[0] as usize]);
+                            out[1].push(LINEAR_LUT_U8[px[1] as usize]);
+                            out[2].push(LINEAR_LUT_U8[px[2] as usize]);
+                        }
+                    }
+                    return Ok(out);
+                }
+                (SampleLayout::BGRA8 | SampleLayout::BGRX8, Transfer::Srgb, false) => {
+                    for (ri, y) in (y0..y1).enumerate() {
+                        if ri & (LINEARIZE_STOP_ROWS - 1) == 0 {
+                            stop.check()?;
+                        }
+                        let row = self.view.row(y as u32);
+                        for px in row[..self.width * 4].chunks_exact(4) {
+                            out[0].push(LINEAR_LUT_U8[px[2] as usize]);
+                            out[1].push(LINEAR_LUT_U8[px[1] as usize]);
+                            out[2].push(LINEAR_LUT_U8[px[0] as usize]);
+                        }
+                    }
+                    return Ok(out);
+                }
+                (SampleLayout::RGBF32, Transfer::Linear, false) => {
+                    for (ri, y) in (y0..y1).enumerate() {
+                        if ri & (LINEARIZE_STOP_ROWS - 1) == 0 {
+                            stop.check()?;
+                        }
+                        let row = self.view.row(y as u32);
+                        for px in row[..self.width * 12].chunks_exact(12) {
+                            out[0].push(read_f32(&px[0..]));
+                            out[1].push(read_f32(&px[4..]));
+                            out[2].push(read_f32(&px[8..]));
+                        }
+                    }
+                    return Ok(out);
+                }
+                _ => {
+                    for (ri, y) in (y0..y1).enumerate() {
+                        if ri & (LINEARIZE_STOP_ROWS - 1) == 0 {
+                            stop.check()?;
+                        }
+                        let row = self.view.row(y as u32);
+                        for px in row[..self.width * bpp].chunks_exact(bpp) {
+                            let rgb = self.decode_pixel(px, bg);
+                            out[0].push(rgb[0]);
+                            out[1].push(rgb[1]);
+                            out[2].push(rgb[2]);
+                        }
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+
+        // Reflect-101 padded path (sub-8px inputs).
+        for (ri, y) in (y0..y1).enumerate() {
+            if ri & (LINEARIZE_STOP_ROWS - 1) == 0 {
+                stop.check()?;
+            }
+            let sy = crate::reflect_index(y, self.height);
+            let row = self.view.row(sy as u32);
+            for x in 0..ow {
+                let sx = crate::reflect_index(x, self.width);
+                let px = &row[sx * bpp..(sx + 1) * bpp];
+                let rgb = self.decode_pixel(px, bg);
+                out[0].push(rgb[0]);
+                out[1].push(rgb[1]);
+                out[2].push(rgb[2]);
+            }
+        }
+        Ok(out)
+    }
 }
 
 // ============================================================================
 // HDR/PU21 funnel (`hdr-pu` feature)
 // ============================================================================
 
-/// [`funnel`] variant for the PU21 path: produces linear planes of
-/// **absolute luminance in cd/m²**.
+/// Materialized linear nits planes produced by the deprecated PU21 path.
+#[cfg(feature = "hdr-pu")]
+pub(crate) struct NitsInput {
+    pub(crate) planes: [Vec<f32>; 3],
+    pub(crate) alpha: Option<Vec<f32>>,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+/// Variant for the deprecated PU21 path: produces linear planes of
+/// **absolute luminance in cd/m²** directly from `PixelView::row(y)` with no
+/// intermediate whole-image copy (including on banded or premultiplied views).
 ///
 /// Accepted descriptors:
 /// - `Linear` f32 — treated as absolute nits directly.
@@ -532,22 +649,28 @@ fn unpremultiply(slice: &PixelSlice<'_>) -> Vec<u8> {
 ///   are *not* gamut-converted (the opsin matrix consumes whatever
 ///   primaries the source declares — same convention as zensim's PU path).
 #[cfg(feature = "hdr-pu")]
-pub(crate) fn funnel_nits(slice: &PixelSlice<'_>) -> Result<PreparedInput, Ssimulacra2Error> {
+pub(crate) fn funnel_nits(slice: &PixelView<'_>) -> Result<NitsInput, Ssimulacra2Error> {
     use crate::pipeline::pu21;
 
-    let desc = slice.descriptor();
-    let (w, h) = (slice.width() as usize, slice.rows() as usize);
+    validate_view(slice)?;
+    let desc = slice.format();
+    let ColorInfo {
+        transfer,
+        range,
+        alpha: alpha_mode,
+        ..
+    } = extract_rgb_or_gray_color(desc.color())?;
+    let (w, h) = (slice.width() as usize, slice.height() as usize);
     let npix = checked_dimensions(w, h)?;
-    validate_alpha_layout(slice)?;
-    if desc.signal_range != SignalRange::Full {
+    if range != SignalRange::Full {
         return Err(Ssimulacra2Error::UnsupportedInput(
             "narrow/limited signal range — expand to full range upstream",
         ));
     }
 
-    let pq = matches!(desc.transfer, TransferFunction::Pq);
-    let hlg = matches!(desc.transfer, TransferFunction::Hlg);
-    let linear = matches!(desc.transfer, TransferFunction::Linear);
+    let pq = matches!(transfer, Transfer::Pq);
+    let hlg = matches!(transfer, Transfer::Hlg(_));
+    let linear = matches!(transfer, Transfer::Linear);
     if !(pq || hlg || linear) {
         return Err(Ssimulacra2Error::UnsupportedInput(
             "PU path needs Linear f32 (nits) or Pq/Hlg descriptors",
@@ -555,11 +678,11 @@ pub(crate) fn funnel_nits(slice: &PixelSlice<'_>) -> Result<PreparedInput, Ssimu
     }
     if linear
         && !matches!(
-            desc.format,
-            PixelFormat::RgbF32
-                | PixelFormat::RgbaF32
-                | PixelFormat::GrayF32
-                | PixelFormat::GrayAF32
+            desc.layout(),
+            SampleLayout::RGBF32
+                | SampleLayout::RGBAF32
+                | SampleLayout::GRAYF32
+                | SampleLayout::GRAYAF32
         )
     {
         return Err(Ssimulacra2Error::UnsupportedInput(
@@ -567,109 +690,14 @@ pub(crate) fn funnel_nits(slice: &PixelSlice<'_>) -> Result<PreparedInput, Ssimu
         ));
     }
 
-    // Premultiplied alpha un-multiplied in code-value space first.
-    let data: Cow<'_, [u8]> = if matches!(desc.alpha, Some(AlphaMode::Premultiplied)) {
-        Cow::Owned(unpremultiply(slice))
-    } else {
-        Cow::Borrowed(slice.as_strided_bytes())
-    };
-    let stride = slice.stride();
-    let alpha_present = matches!(
-        desc.alpha,
-        Some(AlphaMode::Straight) | Some(AlphaMode::Premultiplied)
-    );
-
-    // Decode one channel's code value → [0,1], then to nits. For HLG the
-    // per-pixel OOTF needs the full triple — handled in the px loop below.
-    let decode01 = |v01: f32| -> f32 {
-        if pq {
-            pu21::pq_channel_to_nits(v01)
-        } else {
-            v01 // Linear: already nits; HLG handled per-triple
-        }
-    };
-
-    let rgb_planes = |data: &[u8],
-                      bpp: usize,
-                      channel_bytes: usize,
-                      read: &dyn Fn(&[u8]) -> f32,
-                      gray: bool,
-                      has_alpha: bool,
-                      alpha_off: usize,
-                      bgr: bool| {
-        let mut planes = [
-            Vec::with_capacity(npix),
-            Vec::with_capacity(npix),
-            Vec::with_capacity(npix),
-        ];
-        let mut alpha = has_alpha.then(|| Vec::with_capacity(npix));
-        for y in 0..h {
-            let row = &data[y * stride..];
-            for px in row[..w * bpp].chunks_exact(bpp) {
-                if hlg {
-                    let triple = if gray {
-                        [read(px); 3]
-                    } else {
-                        core::array::from_fn(|c| {
-                            let src = if bgr { 2 - c } else { c };
-                            read(&px[src * channel_bytes..])
-                        })
-                    };
-                    let n = pu21::hlg_triple_to_nits(triple);
-                    for c in 0..3 {
-                        planes[c].push(if gray { n[0] } else { n[c] });
-                    }
-                } else if gray {
-                    let g = decode01(read(px));
-                    planes[0].push(g);
-                    planes[1].push(g);
-                    planes[2].push(g);
-                } else {
-                    let cbytes = channel_bytes;
-                    for (c, plane) in planes.iter_mut().enumerate() {
-                        let src = if bgr { 2 - c } else { c };
-                        plane.push(decode01(read(&px[src * cbytes..])));
-                    }
-                }
-                if let Some(a) = alpha.as_mut() {
-                    a.push(read(&px[alpha_off..]));
-                }
-            }
-        }
-        (planes, alpha)
-    };
-
-    let (planes, alpha) = match desc.format {
-        PixelFormat::Rgb8
-        | PixelFormat::Rgba8
-        | PixelFormat::Rgbx8
-        | PixelFormat::Bgra8
-        | PixelFormat::Bgrx8
-        | PixelFormat::Gray8 => {
-            let bpp = desc.format.bytes_per_pixel();
-            let (a_off, gray) = match desc.format {
-                PixelFormat::Gray8 => (0, true),
-                _ => (3, false),
-            };
-            let rd = |p: &[u8]| p[0] as f32 * (1.0 / 255.0);
-            let bgr = matches!(desc.format, PixelFormat::Bgra8 | PixelFormat::Bgrx8);
-            rgb_planes(&data, bpp, 1, &rd, gray, alpha_present, a_off, bgr)
-        }
-        PixelFormat::Rgb16 | PixelFormat::Rgba16 | PixelFormat::Gray16 | PixelFormat::GrayA16 => {
-            let bpp = desc.format.bytes_per_pixel();
-            let gray = matches!(desc.format, PixelFormat::Gray16 | PixelFormat::GrayA16);
-            let rd = |p: &[u8]| u16::from_ne_bytes([p[0], p[1]]) as f32 * (1.0 / 65535.0);
-            rgb_planes(&data, bpp, 2, &rd, gray, alpha_present, bpp - 2, false)
-        }
-        PixelFormat::RgbF32
-        | PixelFormat::RgbaF32
-        | PixelFormat::GrayF32
-        | PixelFormat::GrayAF32 => {
-            let bpp = desc.format.bytes_per_pixel();
-            let gray = matches!(desc.format, PixelFormat::GrayF32 | PixelFormat::GrayAF32);
-            let rd = |p: &[u8]| f32::from_ne_bytes([p[0], p[1], p[2], p[3]]);
-            rgb_planes(&data, bpp, 4, &rd, gray, alpha_present, bpp - 4, false)
-        }
+    let (bytes, gray, bgr) = match desc.layout() {
+        SampleLayout::RGB8 | SampleLayout::RGBA8 | SampleLayout::RGBX8 => (1, false, false),
+        SampleLayout::BGRA8 | SampleLayout::BGRX8 => (1, false, true),
+        SampleLayout::GRAY8 => (1, true, false),
+        SampleLayout::RGB16 | SampleLayout::RGBA16 => (2, false, false),
+        SampleLayout::GRAY16 | SampleLayout::GRAYA16 => (2, true, false),
+        SampleLayout::RGBF32 | SampleLayout::RGBAF32 => (4, false, false),
+        SampleLayout::GRAYF32 | SampleLayout::GRAYAF32 => (4, true, false),
         _ => {
             return Err(Ssimulacra2Error::UnsupportedInput(
                 "PU path supports RGB/RGBA/Gray/GrayA layouts",
@@ -677,7 +705,125 @@ pub(crate) fn funnel_nits(slice: &PixelSlice<'_>) -> Result<PreparedInput, Ssimu
         }
     };
 
-    Ok(PreparedInput::Linear {
+    let has_alpha = matches!(alpha_mode, AlphaMode::Straight | AlphaMode::Premultiplied);
+    let premult = alpha_mode == AlphaMode::Premultiplied;
+    let bpp = desc.layout().bytes_per_pixel();
+    let decode01 = |v01: f32| -> f32 {
+        if pq {
+            pu21::pq_channel_to_nits(v01)
+        } else {
+            v01
+        }
+    };
+
+    let mut planes = [
+        Vec::with_capacity(npix),
+        Vec::with_capacity(npix),
+        Vec::with_capacity(npix),
+    ];
+    let mut alpha = has_alpha.then(|| Vec::with_capacity(npix));
+
+    for y in 0..h {
+        let row = slice.row(y as u32);
+        for px in row[..w * bpp].chunks_exact(bpp) {
+            let (rgb01, a_val) = match bytes {
+                1 => {
+                    let a_u8 = if has_alpha {
+                        px[if gray { 1 } else { 3 }]
+                    } else {
+                        255
+                    };
+                    let ch = |raw: u8| {
+                        let v = if premult { unpremul_u8(raw, a_u8) } else { raw };
+                        v as f32 * (1.0 / 255.0)
+                    };
+                    let rgb = if gray {
+                        [ch(px[0]); 3]
+                    } else if bgr {
+                        [ch(px[2]), ch(px[1]), ch(px[0])]
+                    } else {
+                        [ch(px[0]), ch(px[1]), ch(px[2])]
+                    };
+                    (rgb, has_alpha.then(|| a_u8 as f32 * (1.0 / 255.0)))
+                }
+                2 => {
+                    let a_u16 = if has_alpha {
+                        read_u16(&px[(if gray { 1 } else { 3 }) * 2..])
+                    } else {
+                        65535
+                    };
+                    let ch = |raw: u16| {
+                        let v = if premult {
+                            unpremul_u16(raw, a_u16)
+                        } else {
+                            raw
+                        };
+                        v as f32 * (1.0 / 65535.0)
+                    };
+                    let rgb = if gray {
+                        [ch(read_u16(&px[0..])); 3]
+                    } else if bgr {
+                        [
+                            ch(read_u16(&px[4..])),
+                            ch(read_u16(&px[2..])),
+                            ch(read_u16(&px[0..])),
+                        ]
+                    } else {
+                        [
+                            ch(read_u16(&px[0..])),
+                            ch(read_u16(&px[2..])),
+                            ch(read_u16(&px[4..])),
+                        ]
+                    };
+                    (rgb, has_alpha.then(|| a_u16 as f32 * (1.0 / 65535.0)))
+                }
+                _ => {
+                    let a_f = if has_alpha {
+                        read_f32(&px[(if gray { 1 } else { 3 }) * 4..])
+                    } else {
+                        1.0
+                    };
+                    let ch = |raw: f32| if premult { unpremul_f32(raw, a_f) } else { raw };
+                    let rgb = if gray {
+                        [ch(read_f32(&px[0..])); 3]
+                    } else if bgr {
+                        [
+                            ch(read_f32(&px[8..])),
+                            ch(read_f32(&px[4..])),
+                            ch(read_f32(&px[0..])),
+                        ]
+                    } else {
+                        [
+                            ch(read_f32(&px[0..])),
+                            ch(read_f32(&px[4..])),
+                            ch(read_f32(&px[8..])),
+                        ]
+                    };
+                    (rgb, has_alpha.then_some(a_f))
+                }
+            };
+            if hlg {
+                let n = pu21::hlg_triple_to_nits(rgb01);
+                for c in 0..3 {
+                    planes[c].push(if gray { n[0] } else { n[c] });
+                }
+            } else if gray {
+                let g = decode01(rgb01[0]);
+                planes[0].push(g);
+                planes[1].push(g);
+                planes[2].push(g);
+            } else {
+                planes[0].push(decode01(rgb01[0]));
+                planes[1].push(decode01(rgb01[1]));
+                planes[2].push(decode01(rgb01[2]));
+            }
+            if let (Some(dst), Some(av)) = (alpha.as_mut(), a_val) {
+                dst.push(av);
+            }
+        }
+    }
+
+    Ok(NitsInput {
         planes,
         alpha,
         width: w,

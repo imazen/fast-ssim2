@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use fast_ssim2::compute_ssimulacra2;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "video")]
-use yuvxyb::MatrixCoefficients;
+use yuvxyb::{ColorPrimaries, MatrixCoefficients, TransferCharacteristic};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -170,27 +170,29 @@ fn compare_images(source: &Path, distorted: &Path) {
     let source = image::open(source).expect("Failed to open source file");
     let distorted = image::open(distorted).expect("Failed to open distorted file");
 
-    let source_data = source.to_rgb32f().as_chunks::<3>().0.to_vec();
+    let source_rgb = source.to_rgb32f();
 
-    let source_data = zenpixels::PixelSlice::new(
-        bytemuck::cast_slice::<f32, u8>(source_data.as_flattened()),
-        source.width(),
-        source.height(),
-        source.width() as usize * 12,
-        zenpixels::PixelDescriptor::RGBF32.with_transfer(zenpixels::TransferFunction::Srgb),
+    let source_data = zenpixels::PixelView::new(
+        bytemuck::cast_slice::<f32, u8>(source_rgb.as_raw()),
+        source_rgb.width(),
+        source_rgb.height(),
+        source_rgb.width() as usize * 12,
+        zenpixels::PixelFormat::new(zenpixels::SampleLayout::RGBF32, zenpixels::ColorSpace::SRGB)
+            .unwrap(),
     )
-    .expect("Failed to build source PixelSlice");
+    .expect("Failed to build source PixelView");
 
-    let distorted_data = distorted.to_rgb32f().as_chunks::<3>().0.to_vec();
+    let distorted_rgb = distorted.to_rgb32f();
 
-    let distorted_data = zenpixels::PixelSlice::new(
-        bytemuck::cast_slice::<f32, u8>(distorted_data.as_flattened()),
-        distorted.width(),
-        distorted.height(),
-        distorted.width() as usize * 12,
-        zenpixels::PixelDescriptor::RGBF32.with_transfer(zenpixels::TransferFunction::Srgb),
+    let distorted_data = zenpixels::PixelView::new(
+        bytemuck::cast_slice::<f32, u8>(distorted_rgb.as_raw()),
+        distorted_rgb.width(),
+        distorted_rgb.height(),
+        distorted_rgb.width() as usize * 12,
+        zenpixels::PixelFormat::new(zenpixels::SampleLayout::RGBF32, zenpixels::ColorSpace::SRGB)
+            .unwrap(),
     )
-    .expect("Failed to build distorted PixelSlice");
+    .expect("Failed to build distorted PixelView");
 
     let result = compute_ssimulacra2(&source_data, &distorted_data)
         .expect("Failed to calculate ssimulacra2");

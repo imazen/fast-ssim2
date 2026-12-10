@@ -10,19 +10,19 @@
 ## summary
 #
 #   pub modules                                 1
-#   pub types (struct/enum/trait/alias)         3
+#   pub types (struct/enum/trait/alias)         4
 #   pub consts/statics                          3
 #   free functions                              2
 #   inherent methods                            4
 #   re-exports                                  2
-#   trait roster entries (type × trait)        15
-#   auto-trait-complete types                   3
+#   trait roster entries (type × trait)        11
+#   auto-trait-complete types                   4
 #
 # per-module pub lines:
 #   (root)                            8
-#   zenpsy                            7
+#   zenpsy                            8
 
-## items (15 lines)
+## items (16 lines)
 
 pub use Ssimulacra2Scratch
 pub mod zenpsy
@@ -30,6 +30,7 @@ pub use zenpsy::zenpsy_api
 pub struct zenpsy::PreparedSsimulacra2
 pub struct zenpsy::Ssimulacra2
 pub struct zenpsy::Ssimulacra2PatchSession<'a>
+pub struct zenpsy::Ssimulacra2Region<'a>
 pub const zenpsy::MAP_KEY: &str
 pub const zenpsy::SCORE_KEY: &str
 pub const zenpsy::WEIGHTED_SUM_KEY: &str
@@ -37,21 +38,21 @@ pub fn Ssimulacra2Reference::compare_linear_planes(&self, LinearRgbPlanes<'_>, &
 pub fn Ssimulacra2Reference::compare_region_linear_planes(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut crate::Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
 pub fn Ssimulacra2Reference::compare_region_linear_planes_with_config(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut crate::Ssimulacra2Scratch, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
 pub fn Ssimulacra2Reference::compare_region_linear_planes_with_maps(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut crate::Ssimulacra2Scratch, &Ssimulacra2Config<'_>) -> core::result::Result<Ssimulacra2Maps, Ssimulacra2Error>
-pub fn compute_ssimulacra2_pu(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>) -> core::result::Result<f64, Ssimulacra2Error>
-pub fn compute_ssimulacra2_pu_with_config(&zenpixels::buffer::PixelSlice<'_>, &zenpixels::buffer::PixelSlice<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn compute_ssimulacra2_pu(&zenpixels::pixel::view::PixelView<'_>, &zenpixels::pixel::view::PixelView<'_>) -> core::result::Result<f64, Ssimulacra2Error>
+pub fn compute_ssimulacra2_pu_with_config(&zenpixels::pixel::view::PixelView<'_>, &zenpixels::pixel::view::PixelView<'_>, &Ssimulacra2Config<'_>) -> core::result::Result<f64, Ssimulacra2Error>
 
 ## trait impls (4 types)
 
-zenpsy::PreparedSsimulacra2: Forget, Move, zenpsy_api::metric::WarmReference, zenpsy_api::patch::PreparePatchSession
-zenpsy::Ssimulacra2: Clone, Copy, Debug, Default, Forget, Move, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
+zenpsy::PreparedSsimulacra2: zenpsy_api::metric::PrepareRegion, zenpsy_api::metric::WarmReference, zenpsy_api::patch::PreparePatchSession
+zenpsy::Ssimulacra2: Clone, Copy, Debug, Default, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
 zenpsy::Ssimulacra2PatchSession<'_>: zenpsy_api::patch::PatchSession
-zenpsy::Ssimulacra2PatchSession<'a>: Forget, Move
+zenpsy::Ssimulacra2Region<'_>: zenpsy_api::metric::WarmReference
 
 ## auto traits
 
-3 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+4 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 
-## removed by features (20 lines)
+## removed by features (18 lines)
 
 pub fn Ssimulacra2Reference::compare_linear_planes(&self, LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
 pub fn Ssimulacra2Reference::compare_region_linear_planes(&self, (usize, usize, usize, usize), LinearRgbPlanes<'_>, &mut Ssimulacra2Scratch) -> core::result::Result<f64, Ssimulacra2Error>
@@ -64,9 +65,7 @@ impl core::default::Default for Ssimulacra2Scratch
 pub fn Ssimulacra2Scratch::default() -> Self
 impl core::fmt::Debug for Ssimulacra2Scratch
 pub fn Ssimulacra2Scratch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Forget for Ssimulacra2Scratch
 impl core::marker::Freeze for Ssimulacra2Scratch
-impl core::marker::Move for Ssimulacra2Scratch
 impl core::marker::Send for Ssimulacra2Scratch
 impl core::marker::Sync for Ssimulacra2Scratch
 impl core::marker::Unpin for Ssimulacra2Scratch
