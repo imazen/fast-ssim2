@@ -5,9 +5,13 @@
 
 ### QUEUED BREAKING CHANGES
 
-- **0.10.0**: Migrate all public pixel inputs to `zenpixels 0.6`: replace `PixelSlice`, `PixelBuffer`, and `PixelDescriptor` with `PixelView`, `PixelBuf`, and `PixelFormat`. Borrow owned pixels with `as_view()` or wrap typed images with `PixelView::from_imgref` and an explicit color space.
-- **0.10.0**: Attach native HDR luminance anchors to `PixelFormat` with `with_diffuse_white`. Native HLG scoring accepts scene-referred HLG (`HlgMode::Scene`) and rejects display-referred HLG and non-identity orientation.
-- **0.10.0**: Refuse custom CIE primaries (`ColorSpace::RgbCustom`), non-RGB/Gray color spaces, and custom `diffuse_white` on SDR sRGB inputs with `UnsupportedInput` instead of silently assuming BT.709 / default SDR white.
+## [0.10.0] - 2026-12-10
+
+### Breaking Changes
+
+- Migrate all public pixel inputs to `zenpixels 0.6`: replace `PixelSlice`, `PixelBuffer`, and `PixelDescriptor` with `PixelView`, `PixelBuf`, and `PixelFormat`. Borrow owned pixels with `as_view()` or wrap typed images with `PixelView::from_imgref` and an explicit color space.
+- Attach native HDR luminance anchors to `PixelFormat` with `with_diffuse_white`. Native HLG scoring accepts scene-referred HLG (`HlgMode::Scene`) and rejects display-referred HLG and non-identity orientation.
+- Refuse custom CIE primaries (`ColorSpace::RgbCustom`), non-RGB/Gray color spaces, and custom `diffuse_white` on SDR sRGB inputs with `UnsupportedInput` instead of silently assuming BT.709 / default SDR white.
 
 ### Added
 - Incremental SSIMULACRA2 (`fast_ssim2::incremental`) for linear RGB frames, with zero-allocation speculative patch probes (`eval_patch`), checkpoint/rollback, and per-pixel Euler-weighted error maps.
