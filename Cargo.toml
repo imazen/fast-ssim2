@@ -22,6 +22,6 @@ opt-level = 2
 zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "6bbcacb11313923ded6e5eeebb725878c5736453" }
 # Staging patch for the companion ZenPsyAPI resource-planning PR in imazen/zenpixels;
 # remove once zenpsy-api / zenpsy-testkit with resource planning are published.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "45f05dc08d38f0faf70fc526ea4120b40fc69748" }
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "45f05dc08d38f0faf70fc526ea4120b40fc69748" }
-zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "45f05dc08d38f0faf70fc526ea4120b40fc69748" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "027f9c9359478cbcd450ccf48ff613b52648cbb2" }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "027f9c9359478cbcd450ccf48ff613b52648cbb2" }
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "027f9c9359478cbcd450ccf48ff613b52648cbb2" }
