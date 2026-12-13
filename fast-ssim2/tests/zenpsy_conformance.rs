@@ -9,8 +9,9 @@ use zenpsy_api::{
     prepare_reference,
 };
 use zenpsy_testkit::{
-    MetricProfile, assert_conformance, check_metric, check_patch_session, check_prepared,
-    check_prepared_erased, check_regions,
+    MetricProfile, assert_conformance, check_erased_resource_plan, check_metric,
+    check_patch_resource_plan, check_patch_session, check_prepared, check_prepared_erased,
+    check_prepared_resource_plan, check_region_resource_plan, check_regions, check_resource_plan,
 };
 
 fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
@@ -68,6 +69,66 @@ fn fast_ssim2_passes_full_zenpsy_testkit_and_patch_session_conformance() {
         .with_sample_size((64, 64))
         .with_deterministic(true);
     assert_conformance(check_patch_session(&Ssimulacra2, &patch_profile, 1e-10));
+
+    // Resource planning conformance across cold, prepared, region, patch, and erased paths.
+    assert_conformance(check_resource_plan(&Ssimulacra2, &profile));
+    assert_conformance(check_prepared_resource_plan(&Ssimulacra2, &profile));
+    assert_conformance(check_region_resource_plan(&Ssimulacra2, &profile));
+    assert_conformance(check_patch_resource_plan(&Ssimulacra2, &patch_profile));
+    assert_conformance(check_erased_resource_plan(Ssimulacra2, &profile));
+}
+
+#[test]
+fn fast_ssim2_resource_plan_reflects_zero_copy_planar_and_maps() {
+    use zenpsy_api::zenpixels::formats;
+    use zenpsy_api::{
+        FrameSpec, ResourcePlan, ResourceQuery, StorageKind, plan_prepare, plan_score,
+    };
+
+    let planar = FrameSpec::planar_linear_rgb_f32(256, 192);
+    let packed = FrameSpec::packed(256, 192, formats::RGB8_SRGB.clone());
+    let banded = planar.clone().with_storage(StorageKind::Banded);
+
+    let p_planar = plan_prepare(&Ssimulacra2, &ResourceQuery::new(planar.clone())).unwrap();
+    let p_packed = plan_prepare(&Ssimulacra2, &ResourceQuery::new(packed.clone())).unwrap();
+    let p_banded = plan_prepare(&Ssimulacra2, &ResourceQuery::new(banded)).unwrap();
+    // Retained pyramid is identical across layouts; packed/banded add unpack scratch to prepare_peak.
+    assert_eq!(p_planar.retained(), p_packed.retained());
+    assert!(
+        p_packed.prepare_peak().host().estimate_bytes().unwrap()
+            > p_planar.prepare_peak().host().estimate_bytes().unwrap()
+    );
+    assert!(
+        p_banded.prepare_peak().host().estimate_bytes().unwrap()
+            > p_planar.prepare_peak().host().estimate_bytes().unwrap()
+    );
+
+    // Map OFF vs ON (owned vs lending)
+    let score_only = plan_score(&Ssimulacra2, &ResourceQuery::new(planar.clone())).unwrap();
+    let map_owned = plan_score(
+        &Ssimulacra2,
+        &ResourceQuery::new(planar.clone()).with_map(MAP_KEY),
+    )
+    .unwrap();
+    let map_lend = plan_score(
+        &Ssimulacra2,
+        &ResourceQuery::new(planar).with_map(MAP_KEY).with_lending(),
+    )
+    .unwrap();
+    assert!(
+        map_owned.eval_scratch().host().estimate_bytes().unwrap()
+            > score_only.eval_scratch().host().estimate_bytes().unwrap()
+    );
+    assert_eq!(
+        map_owned.output().host().estimate_bytes(),
+        Some(256 * 192 * 4)
+    );
+    assert_eq!(map_lend.output().host().estimate_bytes(), Some(0));
+
+    // Concurrent warm scaling charges retained pyramid once
+    let c1 = ResourcePlan::combine_warm(&p_planar, &score_only, 1);
+    let c4 = ResourcePlan::combine_warm(&p_planar, &score_only, 4);
+    assert!(c4.host().upper_bound_bytes().unwrap() > c1.host().upper_bound_bytes().unwrap());
 }
 
 #[test]

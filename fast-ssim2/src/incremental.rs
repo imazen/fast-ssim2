@@ -1199,6 +1199,187 @@ pub struct IncrementalRef {
 }
 
 impl IncrementalRef {
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn scale_dims(width: usize, height: usize) -> ([(usize, usize); MAX_SCALES], usize) {
+        let mut dims = [(0usize, 0usize); MAX_SCALES];
+        let mut n = 0usize;
+        let (mut w, mut h) = (width, height);
+        let (mut gw, mut gh) = (width, height);
+        for s in 0..MAX_SCALES {
+            if s > 0 && (gw < 8 || gh < 8) {
+                break;
+            }
+            dims[n] = (w, h);
+            n += 1;
+            gw = w;
+            gh = h;
+            w = w.div_ceil(2);
+            h = h.div_ceil(2);
+        }
+        (dims, n)
+    }
+
+    /// Estimate `(retained_bytes, prepare_peak_bytes)` for `IncrementalRef::new_strided`
+    /// excluding caller-side unpack scratch. Returns `None` on arithmetic overflow.
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn estimate_ref_bytes(width: usize, height: usize) -> Option<(u64, u64)> {
+        let npix0 = (width as u64).checked_mul(height as u64)?;
+        let (dims, n_scales) = Self::scale_dims(width, height);
+        let base_scratch = npix0
+            .checked_mul(8)?
+            .checked_add(((width as u64).checked_add(2 * RADIUS as u64)?).checked_mul(4)?)?;
+        let mut retained = 0u64;
+        let mut peak = base_scratch;
+        let mut prev_lin_bytes = 0u64;
+
+        for (s, &(sw, sh)) in dims[..n_scales].iter().enumerate() {
+            let npix = (sw as u64).checked_mul(sh as u64)?;
+            let next_lin_bytes = if s + 1 < n_scales {
+                let (nw, nh) = dims[s + 1];
+                (nw as u64).checked_mul(nh as u64)?.checked_mul(12)?
+            } else {
+                0
+            };
+            let xyb_bytes = npix.checked_mul(12)?;
+            let mut scale_retained = 0u64;
+            for c in 0..3 {
+                let active = active_maps(c, s, n_scales);
+                let mut need_xyb_mu = moment_planes(active) > 0;
+                let mut need_s11 = active[0];
+                for rn in (s + 1)..n_scales {
+                    let ra = active_maps(c, s, rn);
+                    if moment_planes(ra) > 0 {
+                        need_xyb_mu = true;
+                    }
+                    if ra[0] {
+                        need_s11 = true;
+                    }
+                }
+                if need_xyb_mu {
+                    // xyb1 + mu1
+                    scale_retained = scale_retained.checked_add(npix.checked_mul(8)?)?;
+                }
+                if need_s11 {
+                    scale_retained = scale_retained.checked_add(npix.checked_mul(4)?)?;
+                }
+            }
+            // Peak during scale s: previously retained scales + base scratch +
+            // cur lin + next_lin + xyb[3] + mu1/s11 allocations for scale s.
+            let live = retained
+                .checked_add(base_scratch)?
+                .checked_add(prev_lin_bytes)?
+                .checked_add(next_lin_bytes)?
+                .checked_add(xyb_bytes)?
+                .checked_add(scale_retained)?;
+            if live > peak {
+                peak = live;
+            }
+            retained = retained.checked_add(scale_retained)?;
+            prev_lin_bytes = next_lin_bytes;
+        }
+        let struct_overhead =
+            (core::mem::size_of::<RefData>() + n_scales * core::mem::size_of::<RefScale>()) as u64;
+        Some((
+            retained.checked_add(struct_overhead)?,
+            peak.checked_add(struct_overhead)?,
+        ))
+    }
+
+    /// Estimate `CompareScratch` bytes for comparing a `(width, height)` frame
+    /// or region, excluding caller-side unpack scratch and owned map copy.
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn estimate_compare_scratch_bytes(
+        width: usize,
+        height: usize,
+        want_map: bool,
+    ) -> Option<u64> {
+        let npix0 = (width as u64).checked_mul(height as u64)?;
+        let (dims, n_scales) = Self::scale_dims(width, height);
+        // xyb[3] + h_mu + h_s22 + h_s12 = 6 planes at full resolution.
+        let mut bytes = npix0.checked_mul(24)?;
+        if n_scales > 1 {
+            let npix1 = (dims[1].0 as u64).checked_mul(dims[1].1 as u64)?;
+            // lin_next[3], plus lin_cur[3] when n_scales > 2.
+            let lin_planes = if n_scales > 2 { 6u64 } else { 3u64 };
+            bytes = bytes.checked_add(npix1.checked_mul(lin_planes)?.checked_mul(4)?)?;
+        }
+        // Row buffers: pad (w + 2*RADIUS) + 6 row vectors of length w.
+        let row_elems = (width as u64)
+            .checked_mul(7)?
+            .checked_add(2 * RADIUS as u64)?;
+        bytes = bytes.checked_add(row_elems.checked_mul(4)?)?;
+        if want_map {
+            // map_ssim + map_art + map_det + scale_acc + full_map = 5 planes.
+            bytes = bytes.checked_add(npix0.checked_mul(20)?)?;
+        }
+        Some(bytes)
+    }
+
+    /// Estimate `(retained_bytes, prepare_peak_bytes)` for `IncrementalState::new`
+    /// excluding caller-side unpack scratch.
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn estimate_patch_session_bytes(width: usize, height: usize) -> Option<(u64, u64)> {
+        let npix0 = (width as u64).checked_mul(height as u64)?;
+        let (dims, n_scales) = Self::scale_dims(width, height);
+        let mut retained = 0u64;
+        for (s, &(sw, sh)) in dims[..n_scales].iter().enumerate() {
+            let npix = (sw as u64).checked_mul(sh as u64)?;
+            // rgb[3]
+            retained = retained.checked_add(npix.checked_mul(12)?)?;
+            for c in 0..3 {
+                let active = active_maps(c, s, n_scales);
+                let mp = moment_planes(active) as u64;
+                if mp > 0 {
+                    // xyb[c]
+                    retained = retained.checked_add(npix.checked_mul(4)?)?;
+                    let active_count =
+                        u64::from(active[0]) + u64::from(active[1]) + u64::from(active[2]);
+                    // maps[c][m] + filtered rows
+                    retained = retained.checked_add(
+                        npix.checked_mul(active_count.checked_add(mp)?)?
+                            .checked_mul(4)?,
+                    )?;
+                }
+            }
+        }
+        let row_scratch = (width as u64)
+            .checked_mul(7)?
+            .checked_add(2 * RADIUS as u64)?
+            .checked_mul(4)?;
+        retained = retained.checked_add(row_scratch)?;
+        // Init allocates temporary h_mu + h_s22 + h_s12 (3*npix0*4) + next_lin.
+        let init_temp = npix0.checked_mul(12)?.checked_add(if n_scales > 1 {
+            (dims[1].0 as u64)
+                .checked_mul(dims[1].1 as u64)?
+                .checked_mul(12)?
+        } else {
+            0
+        })?;
+        Some((retained, retained.checked_add(init_temp)?))
+    }
+
+    /// Estimate per-probe `EvalScratch` working memory for a `(pw, ph)` patch
+    /// inside a `(full_w, full_h)` image (excluding caller unpack).
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn estimate_patch_scratch_bytes(
+        full_w: usize,
+        full_h: usize,
+        pw: usize,
+        ph: usize,
+    ) -> Option<u64> {
+        // Patch blur halo is up to 48 px on each side (2 * RADIUS * scales).
+        let halo_w = pw.saturating_add(96).min(full_w) as u64;
+        let halo_h = ph.saturating_add(96).min(full_h) as u64;
+        let halo_px = halo_w.checked_mul(halo_h)?;
+        // rgb_a[3] + rgb_b[3] + xyb[3] + dirty_h[3] = 12 f32 planes over halo.
+        let planes = halo_px.checked_mul(48)?;
+        let rows = (full_w as u64)
+            .checked_mul(7)?
+            .checked_add(2 * RADIUS as u64)?
+            .checked_mul(4)?;
+        planes.checked_add(rows)
+    }
+
     /// Precompute the 6-scale reference pyramid from planar linear-sRGB `[0, 1]`.
     pub fn new(reference: LinearPlanes<'_>) -> Result<Self, Ssimulacra2Error> {
         Self::new_strided(reference.into(), &enough::Unstoppable)

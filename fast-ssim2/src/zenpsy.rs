@@ -12,11 +12,13 @@ use crate::incremental::{
 };
 use linear_srgb::default::srgb_u8_to_linear;
 use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
-use zenpsy_api::zenpixels::PixelRect;
+use zenpsy_api::zenpixels::{ColorSpace, Orientation, PixelRect, SampleLayout};
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapGrid, MapRequest,
-    MapView, Metric, MetricError, MetricId, MetricResult, PatchSession, PreparePatchSession,
-    PrepareReference, PrepareRegion, ReferenceMemory, ResultMetricExt, Score, ScoreSpec,
+    BoundScope, Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameLayoutSpec,
+    FrameSpec, FrameView, MapGrid, MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric,
+    MetricError, MetricId, MetricResult, OperationKind, OutputDelivery, PatchSession,
+    PreparePatchSession, PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan,
+    ResourceQuery, ResultMetricExt, Score, ScoreSpec, StorageKind, ThreadingInformation,
     WarmReference, fail,
 };
 
@@ -290,6 +292,93 @@ pub struct Ssimulacra2PatchSession<'a> {
     patch_buf: [Vec<f32>; 3],
 }
 
+/// Fixed conservative overhead slack added to modeled `upper_bound_bytes`
+/// for `Vec` growth/alignment and internal descriptor allocations.
+const BOUND_SLACK_BYTES: u64 = 64 * 1024;
+
+fn conservative_amount(estimate: u64) -> MemoryAmount {
+    let bound = estimate
+        .saturating_add(estimate / 16)
+        .saturating_add(BOUND_SLACK_BYTES);
+    MemoryAmount::bounded(estimate, bound)
+}
+
+fn validate_frame_spec(
+    spec: &FrameSpec,
+    min_size: (u32, u32),
+) -> MetricResult<(usize, usize, u64)> {
+    let (w, h) = spec.size();
+    if w == 0 || h == 0 {
+        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+    }
+    if spec.orientation() != Orientation::Identity {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    if w < min_size.0 || h < min_size.1 {
+        return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
+    }
+    let pixels = spec.pixels().ok_or_else(|| {
+        zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+    })?;
+    if pixels > crate::MAX_IMAGE_PIXELS as u64 {
+        return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+    }
+    let supported = match spec.layout() {
+        FrameLayoutSpec::Packed(fmt) => {
+            (fmt.layout() == SampleLayout::RGB8 && *fmt.color() == ColorSpace::SRGB)
+                || (fmt.layout() == SampleLayout::RGBF32 && *fmt.color() == ColorSpace::LINEAR_SRGB)
+        }
+        FrameLayoutSpec::Planar(_) => spec.is_linear_srgb_f32_planar(),
+        _ => false,
+    };
+    if !supported {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    let wu = usize::try_from(w).map_err(|_| {
+        zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+    })?;
+    let hu = usize::try_from(h).map_err(|_| {
+        zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+    })?;
+    Ok((wu, hu, pixels))
+}
+
+fn validate_query_maps(query: &ResourceQuery<'_>) -> MetricResult<bool> {
+    match query.map_request() {
+        MapRequest::None => Ok(false),
+        MapRequest::Native | MapRequest::Named(MAP_KEY) => Ok(true),
+        MapRequest::Named("") => {
+            fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY))
+        }
+        MapRequest::Named(_) => fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY)),
+        _ => fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY)),
+    }
+}
+
+fn unpack_scratch_bytes(spec: &FrameSpec, pixels: u64) -> u64 {
+    if spec.is_linear_srgb_f32_planar() && spec.storage() != StorageKind::Banded {
+        0
+    } else {
+        pixels.saturating_mul(12)
+    }
+}
+
+fn owned_output_bytes(pixels: u64, want_map: bool, delivery: OutputDelivery) -> u64 {
+    if want_map && delivery == OutputDelivery::Owned {
+        pixels.saturating_mul(4)
+    } else {
+        0
+    }
+}
+
+fn estimate_wall_ms(pixels: u64, pixels_per_ms: u64) -> u64 {
+    pixels.div_ceil(pixels_per_ms.max(1)).max(1)
+}
+
+fn query_concurrency(query: &ResourceQuery<'_>) -> u32 {
+    query.concurrency().get().min(u32::MAX as usize) as u32
+}
+
 impl Metric for Ssimulacra2 {
     type Output = Assessment;
 
@@ -309,6 +398,47 @@ impl Metric for Ssimulacra2 {
         Some((8, 8))
     }
 
+    fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (w, h, pixels) = validate_frame_spec(query.reference(), (8, 8))?;
+        let cand = query.effective_candidate();
+        let (cw, ch, _) = validate_frame_spec(cand, (8, 8))?;
+        if (cw, ch) != (w, h) {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let want_map = validate_query_maps(query)?;
+        let (retained, prep_peak_base) =
+            IncrementalRef::estimate_ref_bytes(w, h).ok_or_else(|| {
+                zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+            })?;
+        let compare_base = IncrementalRef::estimate_compare_scratch_bytes(w, h, want_map)
+            .ok_or_else(|| {
+                zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+            })?;
+        let ref_unpack = unpack_scratch_bytes(query.reference(), pixels);
+        let cand_unpack = unpack_scratch_bytes(cand, pixels);
+        let prep_peak = prep_peak_base.saturating_add(ref_unpack);
+        let eval_working = retained
+            .saturating_add(compare_base)
+            .saturating_add(cand_unpack);
+        let out_bytes = owned_output_bytes(pixels, want_map, query.delivery());
+        // One-shot drops ref prepare temporaries before compare begins.
+        let one_shot_scratch = eval_working.max(prep_peak.saturating_sub(out_bytes));
+        let wall = estimate_wall_ms(pixels, 35_000);
+        Ok(ResourcePlan::cpu(OperationKind::Evaluate)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_eval_scratch(MemoryFootprint::host_only(conservative_amount(
+                one_shot_scratch,
+            )))
+            .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(ThreadingInformation::SERIAL)
+            .with_concurrency(query_concurrency(query)))
+    }
+
     fn evaluate(
         &mut self,
         reference: &FrameView<'_>,
@@ -324,12 +454,35 @@ impl PrepareReference for Ssimulacra2 {
     type Prepared = PreparedSsimulacra2;
 
     fn reference_memory(&self, width: u32, height: u32) -> Option<ReferenceMemory> {
-        let px = u64::from(width).checked_mul(u64::from(height))?;
-        // 6-scale XYB + mu1 + s11 pyramid (~36 B/px persistent, ~48 B/px candidate scratch).
-        Some(ReferenceMemory::new(
-            px.saturating_mul(36),
-            Some(px.saturating_mul(48)),
-        ))
+        let (w, h) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+        if w < 8 || h < 8 {
+            return None;
+        }
+        let (retained, _) = IncrementalRef::estimate_ref_bytes(w, h)?;
+        let scratch = IncrementalRef::estimate_compare_scratch_bytes(w, h, false)?;
+        Some(ReferenceMemory::new(retained, Some(scratch)))
+    }
+
+    fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (w, h, pixels) = validate_frame_spec(query.reference(), (8, 8))?;
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let _ = validate_query_maps(query)?;
+        let (retained, prep_peak_base) =
+            IncrementalRef::estimate_ref_bytes(w, h).ok_or_else(|| {
+                zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+            })?;
+        let prep_peak =
+            prep_peak_base.saturating_add(unpack_scratch_bytes(query.reference(), pixels));
+        let wall = estimate_wall_ms(pixels, 75_000);
+        Ok(ResourcePlan::cpu(OperationKind::PrepareReference)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_prepare_peak(MemoryFootprint::host_only(conservative_amount(prep_peak)))
+            .with_retained(MemoryFootprint::host_only(conservative_amount(retained)))
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(ThreadingInformation::SERIAL))
     }
 
     fn warm_reference(
@@ -364,6 +517,34 @@ impl WarmReference for PreparedSsimulacra2 {
             *v = Vec::new();
         }
         self.compare_scratch.release();
+    }
+
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let cand = query.effective_candidate();
+        let (cw, ch, pixels) = validate_frame_spec(cand, (8, 8))?;
+        let (w, h) = (self.reference.width(), self.reference.height());
+        if (cw, ch) != (w, h) {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let want_map = validate_query_maps(query)?;
+        let compare_base = IncrementalRef::estimate_compare_scratch_bytes(w, h, want_map)
+            .ok_or_else(|| {
+                zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+            })?;
+        let scratch = compare_base.saturating_add(unpack_scratch_bytes(cand, pixels));
+        let out_bytes = owned_output_bytes(pixels, want_map, query.delivery());
+        let wall = estimate_wall_ms(pixels, 55_000);
+        Ok(ResourcePlan::cpu(OperationKind::WarmEvaluate)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_eval_scratch(MemoryFootprint::host_only(conservative_amount(scratch)))
+            .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(ThreadingInformation::SERIAL)
+            .with_concurrency(query_concurrency(query)))
     }
 
     fn evaluate(
@@ -442,8 +623,34 @@ impl PrepareRegion for PreparedSsimulacra2 {
         {
             return None;
         }
-        let px = u64::from(width).checked_mul(u64::from(height))?;
-        Some(ReferenceMemory::new(0, Some(px.saturating_mul(48))))
+        let scratch =
+            IncrementalRef::estimate_compare_scratch_bytes(width as usize, height as usize, false)?;
+        Some(ReferenceMemory::new(0, Some(scratch)))
+    }
+
+    fn plan_region(
+        &self,
+        region: PixelRect,
+        query: &ResourceQuery<'_>,
+    ) -> MetricResult<ResourcePlan> {
+        let pixels = u64::from(region.width).saturating_mul(u64::from(region.height));
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let rect = (
+            region.x as usize,
+            region.y as usize,
+            region.width as usize,
+            region.height as usize,
+        );
+        native(self.reference.validate_region(rect))?;
+        let _ = validate_query_maps(query)?;
+        // Borrows parent pyramid zero-copy: zero preparation peak and zero retained state.
+        Ok(ResourcePlan::cpu(OperationKind::PrepareRegion { region })
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_prepare_peak(MemoryFootprint::zero())
+            .with_retained(MemoryFootprint::zero())
+            .with_threading(ThreadingInformation::SERIAL))
     }
 
     fn warm_region<'a>(
@@ -487,6 +694,37 @@ impl WarmReference for Ssimulacra2Region<'_> {
             *v = Vec::new();
         }
         self.compare_scratch.release();
+    }
+
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let cand = query.effective_candidate();
+        let (cw, ch, pixels) = validate_frame_spec(cand, (8, 8))?;
+        let (rx, ry, w, h) = self.rect;
+        if (cw, ch) != (w, h) {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let want_map = validate_query_maps(query)?;
+        let compare_base = IncrementalRef::estimate_compare_scratch_bytes(w, h, want_map)
+            .ok_or_else(|| {
+                zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+            })?;
+        let scratch = compare_base.saturating_add(unpack_scratch_bytes(cand, pixels));
+        let out_bytes = owned_output_bytes(pixels, want_map, query.delivery());
+        let region = PixelRect::new(rx as u32, ry as u32, w as u32, h as u32);
+        let wall = estimate_wall_ms(pixels, 55_000);
+        Ok(
+            ResourcePlan::cpu(OperationKind::WarmRegionEvaluate { region })
+                .with_bound_scope(BoundScope::MetricOwned)
+                .with_eval_scratch(MemoryFootprint::host_only(conservative_amount(scratch)))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+                .with_wall_ms(wall)
+                .with_cpu_ms(wall)
+                .with_threading(ThreadingInformation::SERIAL)
+                .with_concurrency(query_concurrency(query)),
+        )
     }
 
     fn evaluate(
@@ -572,11 +810,42 @@ impl PreparePatchSession for PreparedSsimulacra2 {
     type Session<'a> = Ssimulacra2PatchSession<'a>;
 
     fn patch_session_memory(&self) -> Option<ReferenceMemory> {
-        let persistent = self.reference.memory_bytes() as u64;
-        Some(ReferenceMemory::new(
-            persistent.saturating_mul(2),
-            Some(512 * 1024),
-        ))
+        let (retained, _) = IncrementalRef::estimate_patch_session_bytes(
+            self.reference.width(),
+            self.reference.height(),
+        )?;
+        let scratch = IncrementalRef::estimate_patch_scratch_bytes(
+            self.reference.width(),
+            self.reference.height(),
+            64.min(self.reference.width()),
+            64.min(self.reference.height()),
+        )?;
+        Some(ReferenceMemory::new(retained, Some(scratch)))
+    }
+
+    fn plan_patch_session(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let baseline = query.effective_candidate();
+        let (bw, bh, pixels) = validate_frame_spec(baseline, (8, 8))?;
+        let (w, h) = (self.reference.width(), self.reference.height());
+        if (bw, bh) != (w, h) {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let (retained, prep_peak_base) = IncrementalRef::estimate_patch_session_bytes(w, h)
+            .ok_or_else(|| {
+                zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+            })?;
+        let prep_peak = prep_peak_base.saturating_add(unpack_scratch_bytes(baseline, pixels));
+        let wall = estimate_wall_ms(pixels, 50_000);
+        Ok(ResourcePlan::cpu(OperationKind::PreparePatchSession)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_prepare_peak(MemoryFootprint::host_only(conservative_amount(prep_peak)))
+            .with_retained(MemoryFootprint::host_only(conservative_amount(retained)))
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(ThreadingInformation::SERIAL))
     }
 
     fn patch_halo_pixels(&self) -> Option<u32> {
@@ -630,6 +899,46 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         for v in &mut self.patch_buf {
             *v = Vec::new();
         }
+    }
+
+    fn plan_patch(
+        &self,
+        region: PixelRect,
+        query: &ResourceQuery<'_>,
+    ) -> MetricResult<ResourcePlan> {
+        if !matches!(query.map_request(), MapRequest::None) {
+            return fail(
+                MetricError::new(ErrorKind::UnsupportedRequest)
+                    .with_metric(FAMILY)
+                    .with_message("maps are not computed on speculative patch probes"),
+            );
+        }
+        let (full_w, full_h) = (self.reference.width(), self.reference.height());
+        let (pw, ph, pixels) = validate_frame_spec(query.reference(), (1, 1))?;
+        if region.width == 0
+            || region.height == 0
+            || (region.x as usize).saturating_add(region.width as usize) > full_w
+            || (region.y as usize).saturating_add(region.height as usize) > full_h
+            || (pw, ph) != (region.width as usize, region.height as usize)
+        {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let base_scratch = IncrementalRef::estimate_patch_scratch_bytes(full_w, full_h, pw, ph)
+            .ok_or_else(|| {
+                zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+            })?;
+        let scratch = base_scratch.saturating_add(unpack_scratch_bytes(query.reference(), pixels));
+        let wall = estimate_wall_ms(pixels.saturating_add(48 * 48), 55_000);
+        Ok(ResourcePlan::cpu(OperationKind::PatchProbe { region })
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_eval_scratch(MemoryFootprint::host_only(conservative_amount(scratch)))
+            .with_output(MemoryFootprint::zero())
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(ThreadingInformation::SERIAL))
     }
 
     fn with_current(
