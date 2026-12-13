@@ -75,17 +75,30 @@ fn fast_ssim2_passes_full_zenpsy_testkit_and_patch_session_conformance() {
     assert_conformance(check_prepared_resource_plan(&Ssimulacra2, &profile));
     assert_conformance(check_region_resource_plan(&Ssimulacra2, &profile));
     assert_conformance(check_patch_resource_plan(&Ssimulacra2, &patch_profile));
-    assert_conformance(check_erased_resource_plan(Ssimulacra2, &profile));
+    assert_conformance(check_erased_resource_plan(
+        &Erased::new(Ssimulacra2),
+        &profile,
+    ));
 }
 
 #[test]
 fn fast_ssim2_resource_plan_reflects_zero_copy_planar_and_maps() {
-    use zenpsy_api::zenpixels::formats;
+    use zenpsy_api::zenpixels::{ColorSpace, PlaneFormat, PlaneRole, SampleType, formats};
     use zenpsy_api::{
-        FrameSpec, ResourcePlan, ResourceQuery, StorageKind, plan_prepare, plan_score,
+        FrameSpec, OutputDelivery, ResourcePlan, ResourceQuery, StorageKind, plan_prepare,
+        plan_score,
     };
 
-    let planar = FrameSpec::planar_linear_rgb_f32(256, 192);
+    let planar = FrameSpec::planar(
+        256,
+        192,
+        &[
+            PlaneFormat::new(PlaneRole::R, SampleType::F32),
+            PlaneFormat::new(PlaneRole::G, SampleType::F32),
+            PlaneFormat::new(PlaneRole::B, SampleType::F32),
+        ],
+    )
+    .with_color(ColorSpace::LINEAR_SRGB);
     let packed = FrameSpec::packed(256, 192, formats::RGB8_SRGB.clone());
     let banded = planar.clone().with_storage(StorageKind::Banded);
 
@@ -112,7 +125,9 @@ fn fast_ssim2_resource_plan_reflects_zero_copy_planar_and_maps() {
     .unwrap();
     let map_lend = plan_score(
         &Ssimulacra2,
-        &ResourceQuery::new(planar).with_map(MAP_KEY).with_lending(),
+        &ResourceQuery::new(planar)
+            .with_map(MAP_KEY)
+            .with_delivery(OutputDelivery::Lending),
     )
     .unwrap();
     assert!(
@@ -126,9 +141,9 @@ fn fast_ssim2_resource_plan_reflects_zero_copy_planar_and_maps() {
     assert_eq!(map_lend.output().host().estimate_bytes(), Some(0));
 
     // Concurrent warm scaling charges retained pyramid once
-    let c1 = ResourcePlan::combine_warm(&p_planar, &score_only, 1);
-    let c4 = ResourcePlan::combine_warm(&p_planar, &score_only, 4);
-    assert!(c4.host().upper_bound_bytes().unwrap() > c1.host().upper_bound_bytes().unwrap());
+    let c1 = ResourcePlan::combined_prepare_and_eval_host(&p_planar, &score_only, 1);
+    let c4 = ResourcePlan::combined_prepare_and_eval_host(&p_planar, &score_only, 4);
+    assert!(c4.upper_bound_bytes().unwrap() > c1.upper_bound_bytes().unwrap());
 }
 
 #[test]
