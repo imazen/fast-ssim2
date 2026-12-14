@@ -20,8 +20,9 @@ opt-level = 2
 # zenanalyze 0.2.0 isn't on crates.io — the pinned dev-only zenjpeg oracle resolves it
 # via the upstream git rev compatible with zenpixels 0.2.x.
 zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "6bbcacb11313923ded6e5eeebb725878c5736453" }
-# Staging patch for the companion ZenPsyAPI resource-planning PR in imazen/zenpixels;
-# remove once zenpsy-api / zenpsy-testkit with resource planning are published.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "027f9c9359478cbcd450ccf48ff613b52648cbb2" }
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "027f9c9359478cbcd450ccf48ff613b52648cbb2" }
-zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "027f9c9359478cbcd450ccf48ff613b52648cbb2" }
+# Staging patch pinning imazen/zenpixels `main` (includes PR #197 resource
+# planning and PR #199 map/cue semantics); remove once zenpsy-api /
+# zenpsy-testkit are published to crates.io.
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "7359945fe9e7c9149488eb755d6dd2c994ceca80" }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "7359945fe9e7c9149488eb755d6dd2c994ceca80" }
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "7359945fe9e7c9149488eb755d6dd2c994ceca80" }

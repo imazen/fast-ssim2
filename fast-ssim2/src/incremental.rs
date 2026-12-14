@@ -3828,6 +3828,351 @@ fn scratch_needs_xyb(rs: &RefScale) -> bool {
     rs.channels.iter().any(|c| moment_planes(c.active) > 0)
 }
 
+#[cfg(feature = "zenpsy")]
+pub(crate) mod plan {
+    use super::{
+        MAX_SCALES, RADIUS, ROW_SLOTS, Rect, RefData, RefScale, ScaleState, active_maps,
+        moment_planes,
+    };
+
+    const F32_BYTES: u64 = size_of::<f32>() as u64;
+    /// Rust `RawVec::MIN_NON_ZERO_CAP` for 4-byte `f32` elements.
+    const F32_MIN_CAP: u64 = 4;
+
+    #[inline]
+    fn f32_vec_bytes(len: u64) -> Option<u64> {
+        if len == 0 {
+            Some(0)
+        } else {
+            len.max(F32_MIN_CAP).checked_mul(F32_BYTES)
+        }
+    }
+
+    #[inline]
+    fn f32_exact_bytes(len: u64) -> Option<u64> {
+        len.checked_mul(F32_BYTES)
+    }
+
+    #[inline]
+    fn grow_f32_cap(cur: u64, needed: u64) -> u64 {
+        if needed <= cur {
+            cur
+        } else if cur == 0 {
+            needed.max(F32_MIN_CAP)
+        } else {
+            needed.max(cur.saturating_mul(2)).max(F32_MIN_CAP)
+        }
+    }
+
+    /// Exact active scale pyramid dimensions matching `IncrementalRef::new_strided`
+    /// and `IncrementalRef::validate_region`.
+    pub(crate) fn scale_dims(
+        w: u64,
+        h: u64,
+        cap_scales: usize,
+    ) -> ([(u64, u64); MAX_SCALES], usize) {
+        let mut dims = [(0u64, 0u64); MAX_SCALES];
+        let mut n = 0usize;
+        let (mut cw, mut ch) = (w, h);
+        let (mut gw, mut gh) = (w, h);
+        let limit = MAX_SCALES.min(cap_scales);
+        for slot in dims.iter_mut().take(limit) {
+            if n > 0 && (gw < 8 || gh < 8) {
+                break;
+            }
+            *slot = (cw, ch);
+            n += 1;
+            gw = cw;
+            gh = ch;
+            cw = cw.div_ceil(2);
+            ch = ch.div_ceil(2);
+        }
+        (dims, n)
+    }
+
+    #[inline]
+    fn ref_channel_needs(c: usize, s: usize, n_scales: usize) -> (bool, bool) {
+        let active = active_maps(c, s, n_scales);
+        let mut need_xyb_mu = moment_planes(active) > 0;
+        let mut need_s11 = active[0];
+        for rn in (s + 1)..n_scales {
+            let ra = active_maps(c, s, rn);
+            if moment_planes(ra) > 0 {
+                need_xyb_mu = true;
+            }
+            if ra[0] {
+                need_s11 = true;
+            }
+        }
+        (need_xyb_mu, need_s11)
+    }
+
+    /// Exact `(prepare_peak_planar, retained)` bytes for `IncrementalRef::new_strided`.
+    pub(crate) fn prepare_ref_bytes(w: u64, h: u64) -> Option<(u64, u64)> {
+        let (dims, n_scales) = scale_dims(w, h, MAX_SCALES);
+        let npix0 = w.checked_mul(h)?;
+        let arc_header = (2 * size_of::<usize>() + size_of::<RefData>()) as u64;
+        let scales_vec = (n_scales as u64).checked_mul(size_of::<RefScale>() as u64)?;
+        let dims_vec = (MAX_SCALES as u64).checked_mul(size_of::<(usize, usize)>() as u64)?;
+        let h_buf = f32_exact_bytes(npix0)?;
+        let sq_buf = f32_exact_bytes(npix0)?;
+        let pad = f32_exact_bytes(w.checked_add(2 * RADIUS as u64)?)?;
+        let base_temps = dims_vec
+            .checked_add(scales_vec)?
+            .checked_add(h_buf)?
+            .checked_add(sq_buf)?
+            .checked_add(pad)?;
+
+        let mut retained_planes = 0u64;
+        let mut cur_lin = 0u64;
+        let mut peak = base_temps;
+
+        for (s, &(sw, sh)) in dims[..n_scales].iter().enumerate() {
+            let npix = sw.checked_mul(sh)?;
+            let plane = f32_exact_bytes(npix)?;
+            let next_lin = if s + 1 < n_scales {
+                let (nw, nh) = dims[s + 1];
+                f32_exact_bytes(nw.checked_mul(nh)?)?.checked_mul(3)?
+            } else {
+                0
+            };
+            // `xyb` starts as 3 allocated planes; channels with `need_xyb_mu`
+            // move `xyb[c]` into `xyb1`, inactive channels stay until end of scale.
+            let mut live = base_temps
+                .checked_add(retained_planes)?
+                .checked_add(cur_lin)?
+                .checked_add(next_lin)?
+                .checked_add(plane.checked_mul(3)?)?;
+            peak = peak.max(live);
+
+            for c in 0..3 {
+                let (need_xyb_mu, need_s11) = ref_channel_needs(c, s, n_scales);
+                if need_xyb_mu {
+                    // `xyb[c]` moved into `xyb1` (+0); allocate `mu1` (+1 plane).
+                    // `blur9_full_plane` also allocates a temporary `zeros: Vec<f32>` of len `sw`.
+                    let zeros_row = f32_exact_bytes(sw)?;
+                    live = live.checked_add(plane)?;
+                    peak = peak.max(live.checked_add(zeros_row)?);
+                    retained_planes = retained_planes.checked_add(plane.checked_mul(2)?)?;
+                    if need_s11 {
+                        live = live.checked_add(plane)?;
+                        peak = peak.max(live.checked_add(zeros_row)?);
+                        retained_planes = retained_planes.checked_add(plane)?;
+                    }
+                }
+            }
+            cur_lin = next_lin;
+        }
+
+        // `Arc::new(RefData)` runs while `dims`, `h_buf`, `sq_buf`, `pad` are still live.
+        let at_return = base_temps
+            .checked_add(retained_planes)?
+            .checked_add(arc_header)?;
+        peak = peak.max(at_return);
+
+        let retained = arc_header
+            .checked_add(scales_vec)?
+            .checked_add(retained_planes)?;
+        Some((peak, retained))
+    }
+
+    /// Exact `CompareScratch` heap bytes `(first_call, steady_state_retained)`
+    /// for `compare_region_strided_into_impl`.
+    ///
+    /// For `n_scales == 2`, call #1 allocates `lin_next` (`3 * npix1`) and
+    /// swaps it into `lin_cur`, so call #2 allocates `lin_next` a second time
+    /// before steady state becomes zero-allocation (`first_call < steady_state`).
+    /// For `n_scales != 2`, `first_call == steady_state`.
+    pub(crate) fn compare_scratch_bytes(
+        w: u64,
+        h: u64,
+        parent_scales: usize,
+        want_map: bool,
+    ) -> Option<(u64, u64)> {
+        let (dims, n_scales) = scale_dims(w, h, parent_scales);
+        let npix0 = w.checked_mul(h)?;
+        let p0 = f32_vec_bytes(npix0)?;
+        let mut first = p0.checked_mul(6)?; // 3 xyb + h_mu + h_s22 + h_s12
+        let mut steady = first;
+        if n_scales > 1 {
+            let npix1 = dims[1].0.checked_mul(dims[1].1)?;
+            let p1 = f32_vec_bytes(npix1)?;
+            let lin_first = if n_scales > 2 { 6 } else { 3 };
+            first = first.checked_add(p1.checked_mul(lin_first)?)?;
+            steady = steady.checked_add(p1.checked_mul(6)?)?;
+        }
+        let pad = f32_vec_bytes(w.checked_add(2 * RADIUS as u64)?)?;
+        let row = f32_vec_bytes(w)?;
+        let row_bytes = pad.checked_add(row.checked_mul(6)?)?;
+        first = first.checked_add(row_bytes)?;
+        steady = steady.checked_add(row_bytes)?;
+        if want_map {
+            let map_bytes = p0.checked_mul(5)?;
+            first = first.checked_add(map_bytes)?;
+            steady = steady.checked_add(map_bytes)?;
+        }
+        Some((first, steady))
+    }
+
+    /// Exact `(prepare_peak_planar, retained)` bytes for `IncrementalState::new`.
+    pub(crate) fn patch_session_bytes(w: u64, h: u64) -> Option<(u64, u64)> {
+        let (dims, n_scales) = scale_dims(w, h, MAX_SCALES);
+        let npix0 = w.checked_mul(h)?;
+        let scales_vec = (n_scales as u64).checked_mul(size_of::<ScaleState>() as u64)?;
+        let pad = f32_vec_bytes(w.checked_add(2 * RADIUS as u64)?)?;
+        let row = f32_vec_bytes(w)?;
+        let scratch_fixed = pad.checked_add(row.checked_mul(6)?)?;
+        let h_temps = f32_exact_bytes(npix0)?.checked_mul(3)?; // h_mu, h_s22, h_s12
+
+        let mut retained_scales = 0u64;
+        let mut cur_lin = f32_exact_bytes(npix0)?.checked_mul(3)?;
+        let mut peak = scales_vec
+            .checked_add(scratch_fixed)?
+            .checked_add(h_temps)?
+            .checked_add(cur_lin)?;
+
+        for (s, &(sw, sh)) in dims[..n_scales].iter().enumerate() {
+            let npix = sw.checked_mul(sh)?;
+            let plane = f32_exact_bytes(npix)?;
+            let next_lin = if s + 1 < n_scales {
+                let (nw, nh) = dims[s + 1];
+                f32_exact_bytes(nw.checked_mul(nh)?)?.checked_mul(3)?
+            } else {
+                0
+            };
+
+            let mut filtered_bytes = 0u64;
+            for c in 0..3 {
+                let mp = moment_planes(active_maps(c, s, n_scales)) as u64;
+                if mp > 0 {
+                    let flen = (ROW_SLOTS as u64).checked_mul(mp)?.checked_mul(sw)?;
+                    filtered_bytes = filtered_bytes.checked_add(f32_exact_bytes(flen)?)?;
+                }
+            }
+
+            let mut live = scales_vec
+                .checked_add(scratch_fixed)?
+                .checked_add(h_temps)?
+                .checked_add(retained_scales)?
+                .checked_add(cur_lin)?
+                .checked_add(next_lin)?
+                .checked_add(plane.checked_mul(3)?)? // xyb
+                .checked_add(filtered_bytes)?;
+            peak = peak.max(live);
+
+            let mut scale_retained = cur_lin.checked_add(filtered_bytes)?;
+            for c in 0..3 {
+                let active = active_maps(c, s, n_scales);
+                let mp = moment_planes(active);
+                if mp == 0 {
+                    // `xyb[c] = Vec::new()` drops the inactive plane immediately.
+                    live = live.saturating_sub(plane);
+                    continue;
+                }
+                scale_retained = scale_retained.checked_add(plane)?;
+                for &is_active in &active {
+                    if is_active {
+                        live = live.checked_add(plane)?;
+                        scale_retained = scale_retained.checked_add(plane)?;
+                    }
+                }
+                peak = peak.max(live);
+            }
+            retained_scales = retained_scales.checked_add(scale_retained)?;
+            cur_lin = next_lin;
+        }
+
+        let retained = scales_vec
+            .checked_add(scratch_fixed)?
+            .checked_add(retained_scales)?;
+        Some((peak, retained))
+    }
+
+    /// Exact `EvalScratch` (or full-frame `CompareScratch`) heap bytes for
+    /// `IncrementalState::eval_patch_with_sum_strided`.
+    pub(crate) fn patch_probe_scratch_bytes(
+        parent_w: u64,
+        parent_h: u64,
+        rx: u64,
+        ry: u64,
+        rw: u64,
+        rh: u64,
+    ) -> Option<u64> {
+        let (dims, n_scales) = scale_dims(parent_w, parent_h, MAX_SCALES);
+        if rx == 0 && ry == 0 && rw == parent_w && rh == parent_h {
+            return compare_scratch_bytes(parent_w, parent_h, n_scales, false).map(|(f, _)| f);
+        }
+        let mut cur = Rect::new(
+            rx as usize,
+            ry as usize,
+            (rx + rw) as usize,
+            (ry + rh) as usize,
+        )
+        .clamp(parent_w as usize, parent_h as usize);
+        if cur.is_empty() {
+            return Some(0);
+        }
+
+        let area0 = (cur.width() as u64).checked_mul(cur.height() as u64)?;
+        let mut cap_rgb_a = area0.max(F32_MIN_CAP);
+        let mut cap_rgb_b = 0u64;
+        let mut cap_xyb = 0u64;
+        let mut cap_dirty = [0u64; 3];
+        let mut cap_bw = 0u64;
+        let mut cap_plen = 0u64;
+        let mut use_a = true;
+
+        for (s, &(sw, sh)) in dims[..n_scales].iter().enumerate() {
+            let cw = cur.width() as u64;
+            let ch = cur.height() as u64;
+            let r_area = cw.checked_mul(ch)?;
+            cap_xyb = grow_f32_cap(cap_xyb, r_area);
+
+            let blurred = cur.expand(RADIUS, sw as usize, sh as usize);
+            let bw = blurred.width() as u64;
+            let p_len = bw.checked_add(2 * RADIUS as u64)?;
+            cap_bw = grow_f32_cap(cap_bw, bw);
+            cap_plen = grow_f32_cap(cap_plen, p_len);
+
+            let dirty_len = ch.checked_mul(bw)?;
+            for c in 0..3 {
+                let mp = moment_planes(active_maps(c, s, n_scales));
+                for slot in cap_dirty.iter_mut().take(mp) {
+                    *slot = grow_f32_cap(*slot, dirty_len);
+                }
+            }
+
+            if s + 1 < n_scales {
+                let (nw, nh) = dims[s + 1];
+                let next = cur.half(nw as usize, nh as usize);
+                let n_area = (next.width() as u64).checked_mul(next.height() as u64)?;
+                if use_a {
+                    cap_rgb_b = grow_f32_cap(cap_rgb_b, n_area);
+                } else {
+                    cap_rgb_a = grow_f32_cap(cap_rgb_a, n_area);
+                }
+                cur = next;
+                use_a = !use_a;
+            }
+        }
+
+        let elems = cap_rgb_a
+            .checked_mul(3)?
+            .checked_add(cap_rgb_b.checked_mul(3)?)?
+            .checked_add(cap_xyb.checked_mul(3)?)?
+            .checked_add(cap_dirty[0])?
+            .checked_add(cap_dirty[1])?
+            .checked_add(cap_dirty[2])?
+            .checked_add(cap_bw.checked_mul(5)?)?
+            .checked_add(cap_plen.checked_mul(3)?)?;
+        elems.checked_mul(F32_BYTES)
+    }
+
+    pub(crate) fn ref_scales_count(iref: &super::IncrementalRef) -> usize {
+        iref.inner.scales.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

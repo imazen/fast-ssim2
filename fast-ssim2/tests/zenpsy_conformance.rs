@@ -130,15 +130,30 @@ fn fast_ssim2_resource_plan_reflects_zero_copy_planar_and_maps() {
             .with_delivery(OutputDelivery::Lending),
     )
     .unwrap();
+    assert!(matches!(
+        p_planar.retained().host(),
+        zenpsy_api::MemoryAmount::Exact(_)
+    ));
+    assert!(matches!(
+        p_planar.prepare_peak().host(),
+        zenpsy_api::MemoryAmount::Exact(_)
+    ));
+    assert!(matches!(
+        p_planar.context_init().host(),
+        zenpsy_api::MemoryAmount::Exact(0)
+    ));
     assert!(
         map_owned.eval_scratch().host().estimate_bytes().unwrap()
             > score_only.eval_scratch().host().estimate_bytes().unwrap()
     );
+    let expected_map_out = (256 * 192 * 4
+        + 2 * size_of::<(zenpsy_api::ScoreSpec, f64)>()
+        + size_of::<zenpsy_api::helpers::MapData>()) as u64;
     assert_eq!(
-        map_owned.output().host().estimate_bytes(),
-        Some(256 * 192 * 4)
+        map_owned.output().host(),
+        zenpsy_api::MemoryAmount::Exact(expected_map_out)
     );
-    assert_eq!(map_lend.output().host().estimate_bytes(), Some(0));
+    assert_eq!(map_lend.output().host(), zenpsy_api::MemoryAmount::Exact(0));
 
     // Concurrent warm scaling charges retained pyramid once
     let c1 = ResourcePlan::combined_prepare_and_eval_host(&p_planar, &score_only, 1);
