@@ -16,10 +16,11 @@ use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
     Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameSpec, FrameView, MapGrid,
-    MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError, MetricId,
-    MetricResult, OperationKind, OutputDelivery, PatchSession, PreparePatchSession,
+    MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError,
+    MetricId, MetricResult, OperationKind, OutputDelivery, PatchSession, PreparePatchSession,
     PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan, ResourceQuery, ResultMetricExt,
-    Score, ScoreSpec, StorageKind, WarmReference, fail, validate_standard_rgb_spec,
+    Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind, WarmReference, fail,
+    validate_standard_rgb_spec,
 };
 
 const FAMILY: &str = "ssimulacra2";
@@ -30,11 +31,18 @@ pub const WEIGHTED_SUM_KEY: &str = "ssimulacra2.weighted_sum";
 /// Per-pixel Euler-weighted spatial error map key (`0.0` = identical, lower is better).
 pub const MAP_KEY: &str = "diffmap";
 
-const SCORE_SPEC: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher).with_perfect(100.0);
-const WEIGHTED_SUM_SPEC: ScoreSpec =
-    ScoreSpec::new(WEIGHTED_SUM_KEY, Direction::Lower).with_perfect(0.0);
+const SCORE_SPEC: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher)
+    .with_perfect(100.0)
+    .with_scale(ScoreScale::Psychophysical);
+const WEIGHTED_SUM_SPEC: ScoreSpec = ScoreSpec::new(WEIGHTED_SUM_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::LinearEnergy);
 static SCORE_SPECS: [ScoreSpec; 2] = [SCORE_SPEC, WEIGHTED_SUM_SPEC];
-static MAP_SPEC: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower).with_perfect(0.0);
+static MAP_SPEC: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::LinearEnergy)
+    .with_map_normalization(MapNormalization::AdditiveShare)
+    .with_spatial_pooling(SpatialPooling::Mean);
 
 fn classify(e: &Ssimulacra2Error) -> ErrorKind {
     match e {
@@ -660,6 +668,14 @@ impl PrepareReference for Ssimulacra2 {
 impl WarmReference for PreparedSsimulacra2 {
     type Output = Assessment;
 
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORE_SPECS
+    }
+
+    fn map_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&MAP_SPEC)
+    }
+
     fn is_deterministic(&self) -> bool {
         true
     }
@@ -822,6 +838,14 @@ impl PrepareRegion for PreparedSsimulacra2 {
 
 impl WarmReference for Ssimulacra2Region<'_> {
     type Output = Assessment;
+
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORE_SPECS
+    }
+
+    fn map_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&MAP_SPEC)
+    }
 
     fn is_deterministic(&self) -> bool {
         true

@@ -9,9 +9,10 @@ use zenpsy_api::{
     prepare_reference,
 };
 use zenpsy_testkit::{
-    MetricProfile, assert_conformance, check_erased_resource_plan, check_metric,
-    check_patch_resource_plan, check_patch_session, check_prepared, check_prepared_erased,
-    check_prepared_resource_plan, check_region_resource_plan, check_regions, check_resource_plan,
+    MetricProfile, assert_conformance, check_erased_resource_plan, check_map_semantics,
+    check_metric, check_patch_resource_plan, check_patch_session, check_prepared,
+    check_prepared_erased, check_prepared_resource_plan, check_region_resource_plan, check_regions,
+    check_resource_plan,
 };
 
 fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
@@ -54,6 +55,7 @@ fn fast_ssim2_passes_full_zenpsy_testkit_and_patch_session_conformance() {
 
     let mut m = Ssimulacra2;
     assert_conformance(check_metric(&mut m, &profile));
+    assert_conformance(check_map_semantics(&mut m, &profile));
     assert_conformance(check_prepared(&mut m, &profile));
     assert_conformance(check_regions(&Ssimulacra2, &profile));
     assert_conformance(check_prepared_erased(
@@ -426,5 +428,71 @@ fn fast_ssim2_prepare_region_borrows_parent_and_enforces_alignment() {
     assert_eq!(
         bad.err().unwrap().error().kind(),
         zenpsy_api::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn fast_ssim2_declares_score_scale_and_additive_share_map_semantics() {
+    use zenpsy_api::{Direction, MapNormalization, Metric, ScoreScale, SpatialPooling};
+
+    let m = Ssimulacra2;
+    let scores = m.score_specs();
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[0].key(), SCORE_KEY);
+    assert_eq!(scores[0].direction(), Direction::Higher);
+    assert_eq!(scores[0].perfect(), Some(100.0));
+    assert_eq!(scores[0].scale(), ScoreScale::Psychophysical);
+
+    assert_eq!(scores[1].key(), WEIGHTED_SUM_KEY);
+    assert_eq!(scores[1].direction(), Direction::Lower);
+    assert_eq!(scores[1].perfect(), Some(0.0));
+    assert_eq!(scores[1].scale(), ScoreScale::LinearEnergy);
+
+    let maps = m.map_specs();
+    assert_eq!(maps.len(), 1);
+    assert_eq!(maps[0].key(), MAP_KEY);
+    assert_eq!(maps[0].direction(), Direction::Lower);
+    assert_eq!(maps[0].perfect(), Some(0.0));
+    assert_eq!(maps[0].scale(), ScoreScale::LinearEnergy);
+    assert_eq!(maps[0].map_normalization(), MapNormalization::AdditiveShare);
+    assert_eq!(maps[0].spatial_pooling(), SpatialPooling::Mean);
+
+    let (w, h) = (32u32, 32u32);
+    let n = (w * h) as usize;
+    let r_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+        (0..n)
+            .map(|i| ((i * 17 + c * 31) % 251) as f32 / 255.0)
+            .collect()
+    });
+    let d_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+        (0..n)
+            .map(|i| ((i * 29 + c * 47) % 251) as f32 / 255.0)
+            .collect()
+    });
+    let ref_v = mk_frame(&r_buf, w, h);
+    let cand_v = mk_frame(&d_buf, w, h);
+
+    let mut prepared = prepare_reference(&Ssimulacra2, &ref_v, EvalOpts::new()).unwrap();
+    assert_eq!(prepared.score_specs(), scores);
+    assert_eq!(prepared.map_specs(), maps);
+
+    let reg = prepared
+        .prepare_region(PixelRect::new(0, 0, w, h), EvalOpts::new())
+        .unwrap();
+    assert_eq!(reg.score_specs(), scores);
+    assert_eq!(reg.map_specs(), maps);
+
+    let eval = prepared
+        .score(&cand_v, EvalOpts::new().with_map(MAP_KEY))
+        .unwrap();
+    let energy = eval.linear_energy_score().expect("LinearEnergy scalar");
+    assert_eq!(energy.spec.key(), WEIGHTED_SUM_KEY);
+    let map = eval.map(MAP_KEY).expect("diffmap");
+    let mean_density = map.mean_rect_density(PixelRect::new(0, 0, w, h)).unwrap();
+    let rel_err = (mean_density - energy.value).abs() / energy.value.abs().max(1e-6);
+    assert!(
+        rel_err < 1e-4,
+        "AdditiveShare full-frame mean_rect_density {mean_density} vs weighted_sum {} (rel={rel_err})",
+        energy.value
     );
 }
