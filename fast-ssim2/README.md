@@ -29,14 +29,16 @@ variant.
 ## Zenpixels and incremental scoring
 
 Enable `zenpsy` to score Zenpixels 0.6 packed or planar frames using
-`fast_ssim2::zenpsy::Ssimulacra2`. Import `FrameView`, `EvalOpts`, and
-`prepare_reference` from `fast_ssim2::zenpsy::zenpsy_api`. The prepared
-reference supports repeated comparisons, optional difference maps,
-`prepare_region` for zero-copy borrowed parent-cache tile scoring, and
-`prepare_patch_session` for evaluating a replacement rectangle before
-accepting it. Packed inputs use eligible SDR RGB layouts. The planar path
-accepts linear-sRGB F32 RGB. For native HDR, use the standard scoring APIs
-described below.
+`fast_ssim2::zenpsy::Ssimulacra2` (`zenpsy-api 0.1.1`). Import `FrameView`,
+`EvalOpts`, and `prepare_reference` from `fast_ssim2::zenpsy::zenpsy_api`. The
+prepared reference supports repeated comparisons, optional `"diffmap"` Euler
+attribution maps (`MapNormalization::AdditiveShare`, `SpatialPooling::Mean`),
+`prepare_region` for zero-copy borrowed parent-cache tile scoring,
+`prepare_patch_session` for evaluating a replacement rectangle before accepting
+it, and exact closed-form pre-allocation resource planning (`plan_score`,
+`plan_prepare`, `plan_eval`, `plan_region`, `plan_patch_session`, `plan_patch`).
+Packed inputs use eligible SDR RGB layouts. The planar path accepts linear-sRGB
+F32 RGB. For native HDR, use the standard scoring APIs described below.
 
 ## Compare images
 

@@ -5,6 +5,22 @@
 
 ### QUEUED BREAKING CHANGES
 
+## [0.10.1] - 2026-12-14
+
+### Added
+- Exact closed-form pre-allocation resource planning for the `zenpsy` adapter (`Metric::plan_resources`, `PrepareReference::plan_prepare`, `WarmReference::plan_eval` on `PreparedSsimulacra2` and `Ssimulacra2Region`, `PrepareRegion::plan_region`, `PreparePatchSession::plan_patch_session`, and `PatchSession::plan_patch`), modeling exact pyramid, scratch, incremental-state, unpack, and output heap footprints on both 64-bit and 32-bit WASM targets.
+- `zenpsy-api 0.1.1` scalar and spatial-map semantics metadata:
+  - `"ssimulacra2"` declares `ScoreScale::Psychophysical` (`Direction::Higher`, `perfect = 100.0`).
+  - `"ssimulacra2.weighted_sum"` declares `ScoreScale::LinearEnergy` (`Direction::Lower`, `perfect = 0.0`).
+  - `"diffmap"` declares `ScoreScale::LinearEnergy`, `MapNormalization::AdditiveShare` (Euler per-pixel attribution shares summing to `ssimulacra2.weighted_sum`), and `SpatialPooling::Mean`.
+- `WarmReference::score_specs` and `WarmReference::map_specs` implementations on `PreparedSsimulacra2` and `Ssimulacra2Region`.
+
+### Changed
+- Upgrade optional `zenpsy-api` dependency and `zenpsy-testkit` dev-dependency from `0.1.0` to `0.1.1` (all crates resolved from crates.io).
+- Tighten `build_assessment` map `Vec` initial capacity to exact size (bit-identical outputs, zero numeric change).
+- Expand `zenpsy_conformance` with `zenpsy-testkit` resource-planning conformance checks (`check_resource_plan`, `check_prepared_resource_plan`, `check_region_resource_plan`, `check_patch_resource_plan`, `check_erased_resource_plan`), `check_map_semantics`, and explicit score-scale / `AdditiveShare` metadata assertions.
+- Trigger full cross-platform CI on release tags (`v*`, `*-v*`) in `.github/workflows/ci.yml`.
+
 ## [0.10.0] - 2026-12-10
 
 ### Breaking Changes
