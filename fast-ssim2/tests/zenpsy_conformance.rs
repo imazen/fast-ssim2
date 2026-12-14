@@ -9,8 +9,10 @@ use zenpsy_api::{
     prepare_reference,
 };
 use zenpsy_testkit::{
-    MetricProfile, assert_conformance, check_metric, check_patch_session, check_prepared,
-    check_prepared_erased, check_regions,
+    MetricProfile, assert_conformance, check_erased_resource_plan, check_map_semantics,
+    check_metric, check_patch_resource_plan, check_patch_session, check_prepared,
+    check_prepared_erased, check_prepared_resource_plan, check_region_resource_plan, check_regions,
+    check_resource_plan,
 };
 
 fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
@@ -53,6 +55,7 @@ fn fast_ssim2_passes_full_zenpsy_testkit_and_patch_session_conformance() {
 
     let mut m = Ssimulacra2;
     assert_conformance(check_metric(&mut m, &profile));
+    assert_conformance(check_map_semantics(&mut m, &profile));
     assert_conformance(check_prepared(&mut m, &profile));
     assert_conformance(check_regions(&Ssimulacra2, &profile));
     assert_conformance(check_prepared_erased(
@@ -68,6 +71,96 @@ fn fast_ssim2_passes_full_zenpsy_testkit_and_patch_session_conformance() {
         .with_sample_size((64, 64))
         .with_deterministic(true);
     assert_conformance(check_patch_session(&Ssimulacra2, &patch_profile, 1e-10));
+
+    // Resource planning conformance across cold, prepared, region, patch, and erased paths.
+    assert_conformance(check_resource_plan(&Ssimulacra2, &profile));
+    assert_conformance(check_prepared_resource_plan(&Ssimulacra2, &profile));
+    assert_conformance(check_region_resource_plan(&Ssimulacra2, &profile));
+    assert_conformance(check_patch_resource_plan(&Ssimulacra2, &patch_profile));
+    assert_conformance(check_erased_resource_plan(
+        &Erased::new(Ssimulacra2),
+        &profile,
+    ));
+}
+
+#[test]
+fn fast_ssim2_resource_plan_reflects_zero_copy_planar_and_maps() {
+    use zenpsy_api::zenpixels::{ColorSpace, PlaneFormat, PlaneRole, SampleType, formats};
+    use zenpsy_api::{
+        FrameSpec, OutputDelivery, ResourcePlan, ResourceQuery, StorageKind, plan_prepare,
+        plan_score,
+    };
+
+    let planar = FrameSpec::planar(
+        256,
+        192,
+        &[
+            PlaneFormat::new(PlaneRole::R, SampleType::F32),
+            PlaneFormat::new(PlaneRole::G, SampleType::F32),
+            PlaneFormat::new(PlaneRole::B, SampleType::F32),
+        ],
+    )
+    .with_color(ColorSpace::LINEAR_SRGB);
+    let packed = FrameSpec::packed(256, 192, formats::RGB8_SRGB.clone());
+    let banded = planar.clone().with_storage(StorageKind::Banded);
+
+    let p_planar = plan_prepare(&Ssimulacra2, &ResourceQuery::new(planar.clone())).unwrap();
+    let p_packed = plan_prepare(&Ssimulacra2, &ResourceQuery::new(packed.clone())).unwrap();
+    let p_banded = plan_prepare(&Ssimulacra2, &ResourceQuery::new(banded)).unwrap();
+    // Retained pyramid is identical across layouts; packed/banded add unpack scratch to prepare_peak.
+    assert_eq!(p_planar.retained(), p_packed.retained());
+    assert!(
+        p_packed.prepare_peak().host().estimate_bytes().unwrap()
+            > p_planar.prepare_peak().host().estimate_bytes().unwrap()
+    );
+    assert!(
+        p_banded.prepare_peak().host().estimate_bytes().unwrap()
+            > p_planar.prepare_peak().host().estimate_bytes().unwrap()
+    );
+
+    // Map OFF vs ON (owned vs lending)
+    let score_only = plan_score(&Ssimulacra2, &ResourceQuery::new(planar.clone())).unwrap();
+    let map_owned = plan_score(
+        &Ssimulacra2,
+        &ResourceQuery::new(planar.clone()).with_map(MAP_KEY),
+    )
+    .unwrap();
+    let map_lend = plan_score(
+        &Ssimulacra2,
+        &ResourceQuery::new(planar)
+            .with_map(MAP_KEY)
+            .with_delivery(OutputDelivery::Lending),
+    )
+    .unwrap();
+    assert!(matches!(
+        p_planar.retained().host(),
+        zenpsy_api::MemoryAmount::Exact(_)
+    ));
+    assert!(matches!(
+        p_planar.prepare_peak().host(),
+        zenpsy_api::MemoryAmount::Exact(_)
+    ));
+    assert!(matches!(
+        p_planar.context_init().host(),
+        zenpsy_api::MemoryAmount::Exact(0)
+    ));
+    assert!(
+        map_owned.eval_scratch().host().estimate_bytes().unwrap()
+            > score_only.eval_scratch().host().estimate_bytes().unwrap()
+    );
+    let expected_map_out = (256 * 192 * 4
+        + 2 * size_of::<(zenpsy_api::ScoreSpec, f64)>()
+        + size_of::<zenpsy_api::helpers::MapData>()) as u64;
+    assert_eq!(
+        map_owned.output().host(),
+        zenpsy_api::MemoryAmount::Exact(expected_map_out)
+    );
+    assert_eq!(map_lend.output().host(), zenpsy_api::MemoryAmount::Exact(0));
+
+    // Concurrent warm scaling charges retained pyramid once
+    let c1 = ResourcePlan::combined_prepare_and_eval_host(&p_planar, &score_only, 1);
+    let c4 = ResourcePlan::combined_prepare_and_eval_host(&p_planar, &score_only, 4);
+    assert!(c4.upper_bound_bytes().unwrap() > c1.upper_bound_bytes().unwrap());
 }
 
 #[test]
@@ -335,5 +428,71 @@ fn fast_ssim2_prepare_region_borrows_parent_and_enforces_alignment() {
     assert_eq!(
         bad.err().unwrap().error().kind(),
         zenpsy_api::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn fast_ssim2_declares_score_scale_and_additive_share_map_semantics() {
+    use zenpsy_api::{Direction, MapNormalization, Metric, ScoreScale, SpatialPooling};
+
+    let m = Ssimulacra2;
+    let scores = m.score_specs();
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[0].key(), SCORE_KEY);
+    assert_eq!(scores[0].direction(), Direction::Higher);
+    assert_eq!(scores[0].perfect(), Some(100.0));
+    assert_eq!(scores[0].scale(), ScoreScale::Psychophysical);
+
+    assert_eq!(scores[1].key(), WEIGHTED_SUM_KEY);
+    assert_eq!(scores[1].direction(), Direction::Lower);
+    assert_eq!(scores[1].perfect(), Some(0.0));
+    assert_eq!(scores[1].scale(), ScoreScale::LinearEnergy);
+
+    let maps = m.map_specs();
+    assert_eq!(maps.len(), 1);
+    assert_eq!(maps[0].key(), MAP_KEY);
+    assert_eq!(maps[0].direction(), Direction::Lower);
+    assert_eq!(maps[0].perfect(), Some(0.0));
+    assert_eq!(maps[0].scale(), ScoreScale::LinearEnergy);
+    assert_eq!(maps[0].map_normalization(), MapNormalization::AdditiveShare);
+    assert_eq!(maps[0].spatial_pooling(), SpatialPooling::Mean);
+
+    let (w, h) = (32u32, 32u32);
+    let n = (w * h) as usize;
+    let r_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+        (0..n)
+            .map(|i| ((i * 17 + c * 31) % 251) as f32 / 255.0)
+            .collect()
+    });
+    let d_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+        (0..n)
+            .map(|i| ((i * 29 + c * 47) % 251) as f32 / 255.0)
+            .collect()
+    });
+    let ref_v = mk_frame(&r_buf, w, h);
+    let cand_v = mk_frame(&d_buf, w, h);
+
+    let mut prepared = prepare_reference(&Ssimulacra2, &ref_v, EvalOpts::new()).unwrap();
+    assert_eq!(prepared.score_specs(), scores);
+    assert_eq!(prepared.map_specs(), maps);
+
+    let reg = prepared
+        .prepare_region(PixelRect::new(0, 0, w, h), EvalOpts::new())
+        .unwrap();
+    assert_eq!(reg.score_specs(), scores);
+    assert_eq!(reg.map_specs(), maps);
+
+    let eval = prepared
+        .score(&cand_v, EvalOpts::new().with_map(MAP_KEY))
+        .unwrap();
+    let energy = eval.linear_energy_score().expect("LinearEnergy scalar");
+    assert_eq!(energy.spec.key(), WEIGHTED_SUM_KEY);
+    let map = eval.map(MAP_KEY).expect("diffmap");
+    let mean_density = map.mean_rect_density(PixelRect::new(0, 0, w, h)).unwrap();
+    let rel_err = (mean_density - energy.value).abs() / energy.value.abs().max(1e-6);
+    assert!(
+        rel_err < 1e-4,
+        "AdditiveShare full-frame mean_rect_density {mean_density} vs weighted_sum {} (rel={rel_err})",
+        energy.value
     );
 }

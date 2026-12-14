@@ -6,6 +6,7 @@
 pub use zenpsy_api;
 
 use crate::Ssimulacra2Error;
+use crate::incremental::plan as mem_plan;
 use crate::incremental::{
     CompareScratch, EvalScratch, IncrementalRef, IncrementalState, LinearPlanes, Rect,
     StridedLinearPlanes, score_from_weighted_sum,
@@ -14,10 +15,12 @@ use linear_srgb::default::srgb_u8_to_linear;
 use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapGrid, MapRequest,
-    MapView, Metric, MetricError, MetricId, MetricResult, PatchSession, PreparePatchSession,
-    PrepareReference, PrepareRegion, ReferenceMemory, ResultMetricExt, Score, ScoreSpec,
-    WarmReference, fail,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameSpec, FrameView, MapGrid,
+    MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError,
+    MetricId, MetricResult, OperationKind, OutputDelivery, PatchSession, PreparePatchSession,
+    PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan, ResourceQuery, ResultMetricExt,
+    Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind, WarmReference, fail,
+    validate_standard_rgb_spec,
 };
 
 const FAMILY: &str = "ssimulacra2";
@@ -28,11 +31,18 @@ pub const WEIGHTED_SUM_KEY: &str = "ssimulacra2.weighted_sum";
 /// Per-pixel Euler-weighted spatial error map key (`0.0` = identical, lower is better).
 pub const MAP_KEY: &str = "diffmap";
 
-const SCORE_SPEC: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher).with_perfect(100.0);
-const WEIGHTED_SUM_SPEC: ScoreSpec =
-    ScoreSpec::new(WEIGHTED_SUM_KEY, Direction::Lower).with_perfect(0.0);
+const SCORE_SPEC: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher)
+    .with_perfect(100.0)
+    .with_scale(ScoreScale::Psychophysical);
+const WEIGHTED_SUM_SPEC: ScoreSpec = ScoreSpec::new(WEIGHTED_SUM_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::LinearEnergy);
 static SCORE_SPECS: [ScoreSpec; 2] = [SCORE_SPEC, WEIGHTED_SUM_SPEC];
-static MAP_SPEC: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower).with_perfect(0.0);
+static MAP_SPEC: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::LinearEnergy)
+    .with_map_normalization(MapNormalization::AdditiveShare)
+    .with_spatial_pooling(SpatialPooling::Mean);
 
 fn classify(e: &Ssimulacra2Error) -> ErrorKind {
     match e {
@@ -246,7 +256,7 @@ fn build_assessment(
     weighted_sum: f64,
     map: Option<(Vec<f32>, usize, usize)>,
 ) -> MetricResult<Assessment> {
-    let mut maps = Vec::new();
+    let mut maps = Vec::with_capacity(usize::from(map.is_some()));
     if let Some((values, w, h)) = map {
         let grid = MapGrid::new(w as u32, h as u32)?;
         maps.push(MapData::new(MAP_SPEC.clone(), values, (w, h), w, grid)?);
@@ -290,6 +300,296 @@ pub struct Ssimulacra2PatchSession<'a> {
     patch_buf: [Vec<f32>; 3],
 }
 
+const PREPARE_WALL_NS_PER_PX: u64 = 11;
+const EVAL_WALL_NS_PER_PX: u64 = 14;
+const SCORE_VEC_BYTES: u64 = (2 * size_of::<(ScoreSpec, f64)>()) as u64;
+const TEMP_SCORES_VEC_BYTES: u64 = (2 * size_of::<f64>()) as u64;
+
+fn res_err(kind: ErrorKind) -> zenpsy_api::whereat::At<MetricError> {
+    zenpsy_api::whereat::at(MetricError::new(kind).with_metric(FAMILY))
+}
+
+fn wall_ms(px: u64, ns_per_px: u64) -> u64 {
+    let ms = (u128::from(px) * u128::from(ns_per_px))
+        .div_ceil(1_000_000)
+        .max(1);
+    ms.min(u64::MAX as u128) as u64
+}
+
+fn check_dims(
+    w: u32,
+    h: u32,
+    min_size: (u32, u32),
+    query: &ResourceQuery<'_>,
+) -> MetricResult<u64> {
+    if w == 0 || h == 0 {
+        return Err(res_err(ErrorKind::InvalidInput));
+    }
+    if w < min_size.0 || h < min_size.1 {
+        return Err(res_err(ErrorKind::TooSmall));
+    }
+    let px = u64::from(w)
+        .checked_mul(u64::from(h))
+        .ok_or_else(|| res_err(ErrorKind::Resource))?;
+    if px > crate::MAX_IMAGE_PIXELS as u64 {
+        return Err(res_err(ErrorKind::Resource));
+    }
+    if query.max_pixels().is_some_and(|cap| px > cap) {
+        return Err(res_err(ErrorKind::Resource));
+    }
+    Ok(px)
+}
+
+fn check_map_request(query: &ResourceQuery<'_>, allow_map: bool) -> MetricResult<bool> {
+    match query.map_request() {
+        MapRequest::None => Ok(false),
+        MapRequest::Named("") => Err(res_err(ErrorKind::InvalidConfig)),
+        MapRequest::Native if allow_map => Ok(true),
+        MapRequest::Named(k) if allow_map && k == MAP_KEY => Ok(true),
+        _ => Err(res_err(ErrorKind::NoMap)),
+    }
+}
+
+fn unpack_bytes(spec: &FrameSpec) -> Option<u64> {
+    if spec.is_linear_srgb_f32_planar() && spec.storage() != StorageKind::Banded {
+        return Some(0);
+    }
+    let px = spec.pixels()?;
+    if px == 0 {
+        return Some(0);
+    }
+    px.max(4).checked_mul(12)
+}
+
+fn owned_output_bytes(px: u64, want_map: bool, delivery: OutputDelivery) -> Option<u64> {
+    if delivery == OutputDelivery::Lending {
+        return Some(0);
+    }
+    if !want_map {
+        return Some(SCORE_VEC_BYTES);
+    }
+    let map_pixels = px.checked_mul(size_of::<f32>() as u64)?;
+    let map_vec = size_of::<MapData>() as u64;
+    map_pixels
+        .checked_add(SCORE_VEC_BYTES)?
+        .checked_add(map_vec)
+}
+
+fn eval_scratch_amount(
+    est_base: u64,
+    bnd_base: u64,
+    want_map: bool,
+    delivery: OutputDelivery,
+) -> MemoryAmount {
+    let (est, bnd) = match delivery {
+        OutputDelivery::Lending => (est_base, bnd_base),
+        OutputDelivery::Owned if want_map => (
+            est_base.saturating_add(TEMP_SCORES_VEC_BYTES),
+            bnd_base.saturating_add(TEMP_SCORES_VEC_BYTES),
+        ),
+        OutputDelivery::Owned => {
+            let e = est_base.saturating_add(TEMP_SCORES_VEC_BYTES);
+            let b = bnd_base
+                .saturating_add(TEMP_SCORES_VEC_BYTES)
+                .saturating_add(SCORE_VEC_BYTES);
+            (e, b)
+        }
+        _ => (est_base, bnd_base),
+    };
+    if est == bnd {
+        MemoryAmount::exact(est)
+    } else {
+        MemoryAmount::bounded(est, bnd)
+    }
+}
+
+fn plan_closed_form(
+    op: OperationKind,
+    query: &ResourceQuery<'_>,
+    bound_size: Option<(u32, u32)>,
+    parent_scales: Option<usize>,
+) -> MetricResult<ResourcePlan> {
+    let tag = |e: zenpsy_api::whereat::At<MetricError>| helpers::context(e, FAMILY);
+    let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
+    let max_scales = parent_scales.unwrap_or(6);
+
+    match op {
+        OperationKind::PrepareReference => {
+            let _ = check_map_request(query, true)?;
+            let r = query.reference();
+            validate_standard_rgb_spec(r, (8, 8)).map_err(tag)?;
+            let px = check_dims(r.width(), r.height(), (8, 8), query)?;
+            let (prep_planar, ret) =
+                mem_plan::prepare_ref_bytes(u64::from(r.width()), u64::from(r.height()))
+                    .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let unpack = unpack_bytes(r).ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let prep = prep_planar
+                .checked_add(unpack)
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::exact(prep)))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
+                .with_wall_ms(wall_ms(px, PREPARE_WALL_NS_PER_PX))
+                .with_max_scaling_threads(1))
+        }
+        OperationKind::PrepareRegion { region } => {
+            let _ = check_map_request(query, true)?;
+            let (pw, ph) = bound_size.unwrap_or_else(|| query.reference().size());
+            let _ = check_dims(region.width, region.height, (8, 8), query)?;
+            if region.x.checked_add(region.width).is_none_or(|e| e > pw)
+                || region.y.checked_add(region.height).is_none_or(|e| e > ph)
+            {
+                return Err(res_err(ErrorKind::DimensionMismatch));
+            }
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_wall_ms(0)
+                .with_max_scaling_threads(1))
+        }
+        OperationKind::WarmEvaluate | OperationKind::WarmRegionEvaluate { .. } => {
+            let want_map = check_map_request(query, true)?;
+            let c = query.candidate().unwrap_or_else(|| query.reference());
+            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            let px = check_dims(c.width(), c.height(), (8, 8), query)?;
+            if let Some((bw, bh)) = bound_size
+                && c.size() != (bw, bh)
+            {
+                return Err(res_err(ErrorKind::DimensionMismatch));
+            }
+            let (cmp_first, cmp_steady) = mem_plan::compare_scratch_bytes(
+                u64::from(c.width()),
+                u64::from(c.height()),
+                max_scales,
+                want_map,
+            )
+            .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let unpack = unpack_bytes(c).ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let est_base = cmp_first
+                .checked_add(unpack)
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let bnd_base = cmp_steady
+                .checked_add(unpack)
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let scratch = eval_scratch_amount(est_base, bnd_base, want_map, query.delivery());
+            let out = owned_output_bytes(px, want_map, query.delivery())
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_eval_scratch(MemoryFootprint::host_only(scratch))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out)))
+                .with_wall_ms(wall_ms(px, EVAL_WALL_NS_PER_PX))
+                .with_max_scaling_threads(1)
+                .with_concurrency(lanes))
+        }
+        OperationKind::Evaluate => {
+            let want_map = check_map_request(query, true)?;
+            let r = query.reference();
+            let c = query.candidate().unwrap_or(r);
+            validate_standard_rgb_spec(r, (8, 8)).map_err(tag)?;
+            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            let px = check_dims(r.width(), r.height(), (8, 8), query)?;
+            if r.size() != c.size() {
+                return Err(res_err(ErrorKind::DimensionMismatch));
+            }
+            let (prep_planar, ret) =
+                mem_plan::prepare_ref_bytes(u64::from(r.width()), u64::from(r.height()))
+                    .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let ref_unpack = unpack_bytes(r).ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let prep = prep_planar
+                .checked_add(ref_unpack)
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let (cmp_first, _) = mem_plan::compare_scratch_bytes(
+                u64::from(c.width()),
+                u64::from(c.height()),
+                6,
+                want_map,
+            )
+            .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let cand_unpack = unpack_bytes(c).ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let warm_base = cmp_first
+                .checked_add(cand_unpack)
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let warm_scratch =
+                eval_scratch_amount(warm_base, warm_base, want_map, query.delivery());
+            let eval_scratch = MemoryAmount::exact(prep)
+                .max_envelope(MemoryAmount::exact(ret).saturating_add(warm_scratch));
+            let out = owned_output_bytes(px, want_map, query.delivery())
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::exact(prep)))
+                .with_eval_scratch(MemoryFootprint::host_only(eval_scratch))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out)))
+                .with_wall_ms(wall_ms(px, PREPARE_WALL_NS_PER_PX + EVAL_WALL_NS_PER_PX))
+                .with_max_scaling_threads(1)
+                .with_concurrency(lanes))
+        }
+        OperationKind::PreparePatchSession => {
+            let _ = check_map_request(query, false)?;
+            let c = query.candidate().unwrap_or_else(|| query.reference());
+            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            let px = check_dims(c.width(), c.height(), (8, 8), query)?;
+            if let Some((bw, bh)) = bound_size
+                && c.size() != (bw, bh)
+            {
+                return Err(res_err(ErrorKind::DimensionMismatch));
+            }
+            let (prep_planar, ret) =
+                mem_plan::patch_session_bytes(u64::from(c.width()), u64::from(c.height()))
+                    .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let unpack = unpack_bytes(c).ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let prep = prep_planar
+                .checked_add(unpack)
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::exact(prep)))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
+                .with_wall_ms(wall_ms(px, PREPARE_WALL_NS_PER_PX + EVAL_WALL_NS_PER_PX))
+                .with_max_scaling_threads(1))
+        }
+        OperationKind::PatchProbe { region } => {
+            let (pw, ph) = bound_size.unwrap_or_else(|| query.reference().size());
+            let c = query.candidate().unwrap_or_else(|| query.reference());
+            validate_standard_rgb_spec(c, (1, 1)).map_err(tag)?;
+            let px = check_dims(region.width, region.height, (1, 1), query)?;
+            if region.x.checked_add(region.width).is_none_or(|e| e > pw)
+                || region.y.checked_add(region.height).is_none_or(|e| e > ph)
+                || c.size() != (region.width, region.height)
+            {
+                return Err(res_err(ErrorKind::DimensionMismatch));
+            }
+            let probe = mem_plan::patch_probe_scratch_bytes(
+                u64::from(pw),
+                u64::from(ph),
+                u64::from(region.x),
+                u64::from(region.y),
+                u64::from(region.width),
+                u64::from(region.height),
+            )
+            .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let unpack = unpack_bytes(c).ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let base = probe
+                .checked_add(unpack)
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let scratch = eval_scratch_amount(base, base, false, query.delivery());
+            let out = owned_output_bytes(px, false, query.delivery())
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_eval_scratch(MemoryFootprint::host_only(scratch))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out)))
+                .with_wall_ms(wall_ms(px, EVAL_WALL_NS_PER_PX))
+                .with_max_scaling_threads(1)
+                .with_concurrency(lanes))
+        }
+        _ => Err(res_err(ErrorKind::UnsupportedRequest)),
+    }
+}
+
 impl Metric for Ssimulacra2 {
     type Output = Assessment;
 
@@ -309,6 +609,10 @@ impl Metric for Ssimulacra2 {
         Some((8, 8))
     }
 
+    fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_closed_form(OperationKind::Evaluate, query, None, None)
+    }
+
     fn evaluate(
         &mut self,
         reference: &FrameView<'_>,
@@ -324,12 +628,21 @@ impl PrepareReference for Ssimulacra2 {
     type Prepared = PreparedSsimulacra2;
 
     fn reference_memory(&self, width: u32, height: u32) -> Option<ReferenceMemory> {
+        if width < 8 || height < 8 {
+            return None;
+        }
         let px = u64::from(width).checked_mul(u64::from(height))?;
-        // 6-scale XYB + mu1 + s11 pyramid (~36 B/px persistent, ~48 B/px candidate scratch).
-        Some(ReferenceMemory::new(
-            px.saturating_mul(36),
-            Some(px.saturating_mul(48)),
-        ))
+        if px > crate::MAX_IMAGE_PIXELS as u64 {
+            return None;
+        }
+        let (_, ret) = mem_plan::prepare_ref_bytes(u64::from(width), u64::from(height))?;
+        let (_, scratch) =
+            mem_plan::compare_scratch_bytes(u64::from(width), u64::from(height), 6, false)?;
+        Some(ReferenceMemory::new(ret, Some(scratch)))
+    }
+
+    fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_closed_form(OperationKind::PrepareReference, query, None, None)
     }
 
     fn warm_reference(
@@ -355,6 +668,14 @@ impl PrepareReference for Ssimulacra2 {
 impl WarmReference for PreparedSsimulacra2 {
     type Output = Assessment;
 
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORE_SPECS
+    }
+
+    fn map_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&MAP_SPEC)
+    }
+
     fn is_deterministic(&self) -> bool {
         true
     }
@@ -364,6 +685,18 @@ impl WarmReference for PreparedSsimulacra2 {
             *v = Vec::new();
         }
         self.compare_scratch.release();
+    }
+
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_closed_form(
+            OperationKind::WarmEvaluate,
+            query,
+            Some((
+                self.reference.width() as u32,
+                self.reference.height() as u32,
+            )),
+            Some(mem_plan::ref_scales_count(&self.reference)),
+        )
     }
 
     fn evaluate(
@@ -442,8 +775,36 @@ impl PrepareRegion for PreparedSsimulacra2 {
         {
             return None;
         }
-        let px = u64::from(width).checked_mul(u64::from(height))?;
-        Some(ReferenceMemory::new(0, Some(px.saturating_mul(48))))
+        let (_, scratch) = mem_plan::compare_scratch_bytes(
+            u64::from(width),
+            u64::from(height),
+            mem_plan::ref_scales_count(&self.reference),
+            false,
+        )?;
+        Some(ReferenceMemory::new(0, Some(scratch)))
+    }
+
+    fn plan_region(
+        &self,
+        region: PixelRect,
+        query: &ResourceQuery<'_>,
+    ) -> MetricResult<ResourcePlan> {
+        let rect = (
+            region.x as usize,
+            region.y as usize,
+            region.width as usize,
+            region.height as usize,
+        );
+        native(self.reference.validate_region(rect))?;
+        plan_closed_form(
+            OperationKind::PrepareRegion { region },
+            query,
+            Some((
+                self.reference.width() as u32,
+                self.reference.height() as u32,
+            )),
+            Some(mem_plan::ref_scales_count(&self.reference)),
+        )
     }
 
     fn warm_region<'a>(
@@ -478,6 +839,14 @@ impl PrepareRegion for PreparedSsimulacra2 {
 impl WarmReference for Ssimulacra2Region<'_> {
     type Output = Assessment;
 
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORE_SPECS
+    }
+
+    fn map_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&MAP_SPEC)
+    }
+
     fn is_deterministic(&self) -> bool {
         true
     }
@@ -487,6 +856,17 @@ impl WarmReference for Ssimulacra2Region<'_> {
             *v = Vec::new();
         }
         self.compare_scratch.release();
+    }
+
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (rx, ry, w, h) = self.rect;
+        let region = PixelRect::new(rx as u32, ry as u32, w as u32, h as u32);
+        plan_closed_form(
+            OperationKind::WarmRegionEvaluate { region },
+            query,
+            Some((w as u32, h as u32)),
+            Some(mem_plan::ref_scales_count(self.reference)),
+        )
     }
 
     fn evaluate(
@@ -572,11 +952,23 @@ impl PreparePatchSession for PreparedSsimulacra2 {
     type Session<'a> = Ssimulacra2PatchSession<'a>;
 
     fn patch_session_memory(&self) -> Option<ReferenceMemory> {
-        let persistent = self.reference.memory_bytes() as u64;
-        Some(ReferenceMemory::new(
-            persistent.saturating_mul(2),
-            Some(512 * 1024),
-        ))
+        let (_, ret) = mem_plan::patch_session_bytes(
+            self.reference.width() as u64,
+            self.reference.height() as u64,
+        )?;
+        Some(ReferenceMemory::new(ret, None))
+    }
+
+    fn plan_patch_session(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_closed_form(
+            OperationKind::PreparePatchSession,
+            query,
+            Some((
+                self.reference.width() as u32,
+                self.reference.height() as u32,
+            )),
+            Some(mem_plan::ref_scales_count(&self.reference)),
+        )
     }
 
     fn patch_halo_pixels(&self) -> Option<u32> {
@@ -630,6 +1022,29 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         for v in &mut self.patch_buf {
             *v = Vec::new();
         }
+    }
+
+    fn plan_patch(
+        &self,
+        region: PixelRect,
+        query: &ResourceQuery<'_>,
+    ) -> MetricResult<ResourcePlan> {
+        if !matches!(query.map_request(), MapRequest::None) {
+            return fail(
+                MetricError::new(ErrorKind::UnsupportedRequest)
+                    .with_metric(FAMILY)
+                    .with_message("maps are not computed on speculative patch probes"),
+            );
+        }
+        plan_closed_form(
+            OperationKind::PatchProbe { region },
+            query,
+            Some((
+                self.reference.width() as u32,
+                self.reference.height() as u32,
+            )),
+            Some(mem_plan::ref_scales_count(self.reference)),
+        )
     }
 
     fn with_current(
