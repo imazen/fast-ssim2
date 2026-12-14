@@ -496,3 +496,124 @@ fn fast_ssim2_declares_score_scale_and_additive_share_map_semantics() {
         energy.value
     );
 }
+
+#[test]
+fn fast_ssim2_named_set_and_skip_scores_preserve_bit_exact_diffmap() {
+    use zenpsy_api::zenpixels::formats;
+    use zenpsy_api::{ErrorKind, FrameSpec, Metric, ResourceQuery, WarmReference, plan_score};
+
+    fn map_bits(e: &impl Evaluation) -> Vec<u32> {
+        let m = e.map(MAP_KEY).unwrap();
+        (0..m.values.height())
+            .flat_map(|y| m.f32_row(y).unwrap().iter().copied())
+            .map(f32::to_bits)
+            .collect()
+    }
+
+    let (w, h) = (32u32, 32u32);
+    let n = (w * h) as usize;
+    let mk = |seed: usize| -> [Vec<f32>; 3] {
+        core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 37 + c * 73 + seed * 19) % 251) as f32) / 300.0)
+                .collect()
+        })
+    };
+    let (rb, cb) = (mk(1), mk(2));
+    let (rf, cf) = (mk_frame(&rb, w, h), mk_frame(&cb, w, h));
+    let keys = [MAP_KEY];
+
+    let mut metric = Ssimulacra2;
+    let base = metric
+        .evaluate(&rf, &cf, EvalOpts::new().with_map(MAP_KEY))
+        .unwrap();
+    let expected = map_bits(&base);
+    let named_set = metric
+        .evaluate(&rf, &cf, EvalOpts::new().with_maps(&keys))
+        .unwrap();
+    assert_eq!(map_bits(&named_set), expected);
+    assert_eq!(
+        named_set.primary_score().unwrap().value.to_bits(),
+        base.primary_score().unwrap().value.to_bits()
+    );
+
+    let mut warm = prepare_reference(&Ssimulacra2, &rf, EvalOpts::new()).unwrap();
+    for opts in [
+        EvalOpts::new().with_map_only(MAP_KEY),
+        EvalOpts::new().with_maps_only(&keys),
+        EvalOpts::new().with_native_map_only(),
+    ] {
+        let cold = metric.evaluate(&rf, &cf, opts).unwrap();
+        assert_eq!(cold.scores().count(), 0);
+        assert_eq!(map_bits(&cold), expected);
+
+        let via_api = zenpsy_api::score(&mut metric, &rf, &cf, opts).unwrap();
+        assert_eq!(via_api.scores().count(), 0);
+        assert_eq!(map_bits(&via_api), expected);
+
+        warm.with_evaluation(&cf, opts, &mut |e| {
+            let mut count = 0;
+            e.visit_scores(|_| count += 1);
+            assert_eq!(count, 0);
+            let m = e.map(MAP_KEY).unwrap();
+            let got: Vec<u32> = (0..h)
+                .flat_map(|y| m.f32_row(y).unwrap().iter().copied())
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(got, expected);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let tile = PixelRect::new(0, 0, 16, 16);
+    let crop = cf.crop(tile).unwrap();
+    let mut reg = warm.prepare_region(tile, EvalOpts::new()).unwrap();
+    let reg_base = reg.score(&crop, EvalOpts::new().with_native_map()).unwrap();
+    let reg_mo = reg
+        .score(&crop, EvalOpts::new().with_maps_only(&keys))
+        .unwrap();
+    assert_eq!(reg_mo.scores().count(), 0);
+    assert_eq!(map_bits(&reg_mo), map_bits(&reg_base));
+
+    let spec = FrameSpec::packed(w, h, formats::RGB8_SRGB.clone());
+    let p_named = plan_score(
+        &Ssimulacra2,
+        &ResourceQuery::new(spec.clone()).with_map(MAP_KEY),
+    )
+    .unwrap();
+    let p_set = plan_score(
+        &Ssimulacra2,
+        &ResourceQuery::new(spec.clone()).with_maps(&keys),
+    )
+    .unwrap();
+    assert_eq!(p_set.output(), p_named.output());
+    assert_eq!(
+        plan_score(
+            &Ssimulacra2,
+            &ResourceQuery::new(spec.clone()).with_maps(&[])
+        )
+        .unwrap_err()
+        .error()
+        .kind(),
+        ErrorKind::InvalidConfig
+    );
+    assert_eq!(
+        plan_score(
+            &Ssimulacra2,
+            &ResourceQuery::new(spec).with_maps(&[MAP_KEY, "nope"])
+        )
+        .unwrap_err()
+        .error()
+        .kind(),
+        ErrorKind::NoMap
+    );
+    assert_eq!(
+        warm.evaluate(&cf, EvalOpts::new().with_skip_scores(true))
+            .err()
+            .unwrap()
+            .error()
+            .kind(),
+        ErrorKind::InvalidConfig
+    );
+}

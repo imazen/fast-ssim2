@@ -20,3 +20,6 @@ opt-level = 2
 # zenanalyze 0.2.0 isn't on crates.io — the pinned dev-only zenjpeg oracle resolves it
 # via the upstream git rev compatible with zenpixels 0.2.x.
 zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "6bbcacb11313923ded6e5eeebb725878c5736453" }
+zenpixels = { git = "https://github.com/imazen/zenpixels.git", rev = "9ffa42cea296873dfef0aadf81db8ae4c8620df9" }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels.git", rev = "9ffa42cea296873dfef0aadf81db8ae4c8620df9" }
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels.git", rev = "9ffa42cea296873dfef0aadf81db8ae4c8620df9" }

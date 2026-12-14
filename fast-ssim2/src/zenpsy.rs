@@ -81,22 +81,22 @@ impl Evaluation for ScalarEval {
     }
 }
 
-/// Zero-allocation stack evaluation for lending both scalar scores and a
-/// borrowed `"diffmap"` slice (`with_evaluation`, `with_apply_patch`).
+/// Zero-allocation stack evaluation for lending a borrowed `"diffmap"` slice
+/// with optional scalar scores (`with_evaluation`, `with_apply_patch`).
 #[derive(Clone, Copy, Debug)]
 struct MapEval<'a> {
-    score: f64,
-    weighted_sum: f64,
+    scores: Option<(f64, f64)>,
     map: MapView<'a>,
 }
 
 impl Evaluation for MapEval<'_> {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        [
-            Score::new(&SCORE_SPECS[0], self.score),
-            Score::new(&SCORE_SPECS[1], self.weighted_sum),
-        ]
-        .into_iter()
+        self.scores.into_iter().flat_map(|(score, weighted_sum)| {
+            [
+                Score::new(&SCORE_SPECS[0], score),
+                Score::new(&SCORE_SPECS[1], weighted_sum),
+            ]
+        })
     }
 
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
@@ -252,8 +252,7 @@ fn with_planes<T>(
 }
 
 fn build_assessment(
-    score: f64,
-    weighted_sum: f64,
+    scores: Option<(f64, f64)>,
     map: Option<(Vec<f32>, usize, usize)>,
 ) -> MetricResult<Assessment> {
     let mut maps = Vec::with_capacity(usize::from(map.is_some()));
@@ -261,7 +260,22 @@ fn build_assessment(
         let grid = MapGrid::new(w as u32, h as u32)?;
         maps.push(MapData::new(MAP_SPEC.clone(), values, (w, h), w, grid)?);
     }
-    Assessment::new(&SCORE_SPECS, vec![score, weighted_sum], maps)
+    match scores {
+        Some((score, weighted_sum)) => {
+            Assessment::new(&SCORE_SPECS, vec![score, weighted_sum], maps)
+        }
+        None => Assessment::from_maps(maps),
+    }
+}
+
+fn validate_map_opts(opts: EvalOpts<'_>) -> MetricResult<(bool, bool)> {
+    opts.checkpoint()?;
+    if opts.skip_scores() && !opts.diagnostics() {
+        return Err(res_err(ErrorKind::InvalidConfig));
+    }
+    helpers::validate_map_request(opts, [MAP_KEY])?;
+    let want_map = opts.map_request().wants_key(MAP_KEY);
+    Ok((want_map, opts.skip_scores() && want_map))
 }
 
 /// Configured SSIMULACRA2 `zenpsy-api` metric backed by `fast_ssim2::incremental`.
@@ -344,8 +358,12 @@ fn check_map_request(query: &ResourceQuery<'_>, allow_map: bool) -> MetricResult
     match query.map_request() {
         MapRequest::None => Ok(false),
         MapRequest::Named("") => Err(res_err(ErrorKind::InvalidConfig)),
+        MapRequest::NamedSet(ks) if ks.is_empty() || ks.iter().any(|k| k.is_empty()) => {
+            Err(res_err(ErrorKind::InvalidConfig))
+        }
         MapRequest::Native if allow_map => Ok(true),
         MapRequest::Named(k) if allow_map && k == MAP_KEY => Ok(true),
+        MapRequest::NamedSet(ks) if allow_map && ks.iter().all(|&k| k == MAP_KEY) => Ok(true),
         _ => Err(res_err(ErrorKind::NoMap)),
     }
 }
@@ -651,6 +669,9 @@ impl PrepareReference for Ssimulacra2 {
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Prepared> {
         opts.checkpoint()?;
+        if opts.skip_scores() && !opts.diagnostics() {
+            return Err(res_err(ErrorKind::InvalidConfig));
+        }
         let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
         let iref = with_planes(reference, opts, (8, 8), &mut scratch, |planes| {
             opts.checkpoint()?;
@@ -704,9 +725,7 @@ impl WarmReference for PreparedSsimulacra2 {
         candidate: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        opts.checkpoint()?;
-        helpers::validate_map_request(opts, [MAP_KEY])?;
-        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let (want_map, skip_scores) = validate_map_opts(opts)?;
         let (w, h) = (self.reference.width(), self.reference.height());
         let iref = &self.reference;
         let compare_scratch = &mut self.compare_scratch;
@@ -716,11 +735,8 @@ impl WarmReference for PreparedSsimulacra2 {
         })?;
         opts.checkpoint()?;
         let map = want_map.then(|| self.compare_scratch.full_map[..w * h].to_vec());
-        build_assessment(
-            score_from_weighted_sum(weighted_sum),
-            weighted_sum,
-            map.map(|m| (m, w, h)),
-        )
+        let scores = (!skip_scores).then(|| (score_from_weighted_sum(weighted_sum), weighted_sum));
+        build_assessment(scores, map.map(|m| (m, w, h)))
     }
 
     fn with_evaluation(
@@ -729,9 +745,7 @@ impl WarmReference for PreparedSsimulacra2 {
         opts: EvalOpts<'_>,
         consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
     ) -> MetricResult<()> {
-        opts.checkpoint()?;
-        helpers::validate_map_request(opts, [MAP_KEY])?;
-        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let (want_map, skip_scores) = validate_map_opts(opts)?;
         let (w, h) = (self.reference.width(), self.reference.height());
         let iref = &self.reference;
         let compare_scratch = &mut self.compare_scratch;
@@ -740,7 +754,6 @@ impl WarmReference for PreparedSsimulacra2 {
             native(iref.compare_strided_into(planes, compare_scratch, want_map, opts.pulse()))
         })?;
         opts.checkpoint()?;
-        let score = score_from_weighted_sum(weighted_sum);
         if want_map {
             let map = MapView::from_f32(
                 &MAP_SPEC,
@@ -748,15 +761,13 @@ impl WarmReference for PreparedSsimulacra2 {
                 w as u32,
                 h as u32,
             )?;
-            let eval = MapEval {
-                score,
-                weighted_sum,
-                map,
-            };
+            let scores =
+                (!skip_scores).then(|| (score_from_weighted_sum(weighted_sum), weighted_sum));
+            let eval = MapEval { scores, map };
             consumer(&EvaluationRef::new(&eval))
         } else {
             let eval = ScalarEval {
-                score,
+                score: score_from_weighted_sum(weighted_sum),
                 weighted_sum,
             };
             consumer(&EvaluationRef::new(&eval))
@@ -826,7 +837,7 @@ impl PrepareRegion for PreparedSsimulacra2 {
             region.height as usize,
         );
         native(self.reference.validate_region(rect))?;
-        helpers::validate_map_request(opts, [MAP_KEY])?;
+        let _ = validate_map_opts(opts)?;
         Ok(Ssimulacra2Region {
             reference: &self.reference,
             rect,
@@ -874,9 +885,7 @@ impl WarmReference for Ssimulacra2Region<'_> {
         candidate: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        opts.checkpoint()?;
-        helpers::validate_map_request(opts, [MAP_KEY])?;
-        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let (want_map, skip_scores) = validate_map_opts(opts)?;
         let (_, _, w, h) = self.rect;
         let iref = self.reference;
         let rect = self.rect;
@@ -893,11 +902,8 @@ impl WarmReference for Ssimulacra2Region<'_> {
         })?;
         opts.checkpoint()?;
         let map = want_map.then(|| self.compare_scratch.full_map[..w * h].to_vec());
-        build_assessment(
-            score_from_weighted_sum(weighted_sum),
-            weighted_sum,
-            map.map(|m| (m, w, h)),
-        )
+        let scores = (!skip_scores).then(|| (score_from_weighted_sum(weighted_sum), weighted_sum));
+        build_assessment(scores, map.map(|m| (m, w, h)))
     }
 
     fn with_evaluation(
@@ -906,9 +912,7 @@ impl WarmReference for Ssimulacra2Region<'_> {
         opts: EvalOpts<'_>,
         consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
     ) -> MetricResult<()> {
-        opts.checkpoint()?;
-        helpers::validate_map_request(opts, [MAP_KEY])?;
-        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let (want_map, skip_scores) = validate_map_opts(opts)?;
         let (_, _, w, h) = self.rect;
         let iref = self.reference;
         let rect = self.rect;
@@ -924,7 +928,6 @@ impl WarmReference for Ssimulacra2Region<'_> {
             ))
         })?;
         opts.checkpoint()?;
-        let score = score_from_weighted_sum(weighted_sum);
         if want_map {
             let map = MapView::from_f32(
                 &MAP_SPEC,
@@ -932,15 +935,13 @@ impl WarmReference for Ssimulacra2Region<'_> {
                 w as u32,
                 h as u32,
             )?;
-            let eval = MapEval {
-                score,
-                weighted_sum,
-                map,
-            };
+            let scores =
+                (!skip_scores).then(|| (score_from_weighted_sum(weighted_sum), weighted_sum));
+            let eval = MapEval { scores, map };
             consumer(&EvaluationRef::new(&eval))
         } else {
             let eval = ScalarEval {
-                score,
+                score: score_from_weighted_sum(weighted_sum),
                 weighted_sum,
             };
             consumer(&EvaluationRef::new(&eval))
@@ -1063,9 +1064,7 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         baseline: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        opts.checkpoint()?;
-        helpers::validate_map_request(opts, [MAP_KEY])?;
-        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let (want_map, skip_scores) = validate_map_opts(opts)?;
         let iref = self.reference;
         let new_state = with_planes(baseline, opts, (8, 8), &mut self.patch_buf, |planes| {
             opts.checkpoint()?;
@@ -1084,9 +1083,10 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
                 opts.pulse(),
             ))?;
             let map = self.compare_scratch.full_map[..w * h].to_vec();
-            build_assessment(score_from_weighted_sum(mws), ws, Some((map, w, h)))
+            let scores = (!skip_scores).then(|| (score_from_weighted_sum(mws), ws));
+            build_assessment(scores, Some((map, w, h)))
         } else {
-            build_assessment(score, ws, None)
+            build_assessment(Some((score, ws)), None)
         }
     }
 
@@ -1097,6 +1097,9 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
         opts.checkpoint()?;
+        if opts.skip_scores() && !opts.diagnostics() {
+            return Err(res_err(ErrorKind::InvalidConfig));
+        }
         if !matches!(opts.map_request(), MapRequest::None) {
             return fail(
                 MetricError::new(ErrorKind::UnsupportedRequest)
@@ -1117,7 +1120,7 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
                 opts.pulse(),
             ))
         })?;
-        build_assessment(score, ws, None)
+        build_assessment(Some((score, ws)), None)
     }
 
     fn with_probe_patch(
@@ -1128,6 +1131,9 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
     ) -> MetricResult<()> {
         opts.checkpoint()?;
+        if opts.skip_scores() && !opts.diagnostics() {
+            return Err(res_err(ErrorKind::InvalidConfig));
+        }
         if !matches!(opts.map_request(), MapRequest::None) {
             return fail(
                 MetricError::new(ErrorKind::UnsupportedRequest)
@@ -1161,9 +1167,7 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         patch: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        opts.checkpoint()?;
-        helpers::validate_map_request(opts, [MAP_KEY])?;
-        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let (want_map, skip_scores) = validate_map_opts(opts)?;
         let rect = to_rect(region);
         let state = &mut self.state;
         let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
@@ -1180,9 +1184,10 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
                 opts.pulse(),
             ))?;
             let map = self.compare_scratch.full_map[..w * h].to_vec();
-            build_assessment(score_from_weighted_sum(mws), ws, Some((map, w, h)))
+            let scores = (!skip_scores).then(|| (score_from_weighted_sum(mws), ws));
+            build_assessment(scores, Some((map, w, h)))
         } else {
-            build_assessment(score, ws, None)
+            build_assessment(Some((score, ws)), None)
         }
     }
 
@@ -1193,9 +1198,7 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         opts: EvalOpts<'_>,
         consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
     ) -> MetricResult<()> {
-        opts.checkpoint()?;
-        helpers::validate_map_request(opts, [MAP_KEY])?;
-        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let (want_map, skip_scores) = validate_map_opts(opts)?;
         let rect = to_rect(region);
         let state = &mut self.state;
         let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
@@ -1217,11 +1220,8 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
                 w as u32,
                 h as u32,
             )?;
-            let eval = MapEval {
-                score: score_from_weighted_sum(mws),
-                weighted_sum: ws,
-                map,
-            };
+            let scores = (!skip_scores).then(|| (score_from_weighted_sum(mws), ws));
+            let eval = MapEval { scores, map };
             consumer(&EvaluationRef::new(&eval))
         } else {
             let eval = ScalarEval {
