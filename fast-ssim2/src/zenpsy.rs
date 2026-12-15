@@ -530,12 +530,25 @@ fn plan_closed_form(
             let warm_base = cmp_first
                 .checked_add(cand_unpack)
                 .ok_or_else(|| res_err(ErrorKind::Resource))?;
-            let warm_scratch =
-                eval_scratch_amount(warm_base, warm_base, want_map, query.delivery());
+            // One-shot evaluation constructs an Assessment even when the caller
+            // consumes it locally. Account for that allocation as scratch when
+            // the caller requests lending.
+            let output = owned_output_bytes(px, want_map, OutputDelivery::Owned)
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let (warm_scratch, out) = if query.delivery() == OutputDelivery::Lending {
+                let bytes = warm_base
+                    .checked_add(TEMP_SCORES_VEC_BYTES)
+                    .and_then(|v| v.checked_add(output))
+                    .ok_or_else(|| res_err(ErrorKind::Resource))?;
+                (MemoryAmount::exact(bytes), 0)
+            } else {
+                (
+                    eval_scratch_amount(warm_base, warm_base, want_map, query.delivery()),
+                    output,
+                )
+            };
             let eval_scratch = MemoryAmount::exact(prep)
                 .max_envelope(MemoryAmount::exact(ret).saturating_add(warm_scratch));
-            let out = owned_output_bytes(px, want_map, query.delivery())
-                .ok_or_else(|| res_err(ErrorKind::Resource))?;
             Ok(ResourcePlan::modeled(op)
                 .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
                 .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::exact(prep)))

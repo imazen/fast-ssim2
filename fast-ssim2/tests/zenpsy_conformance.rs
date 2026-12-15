@@ -164,6 +164,40 @@ fn fast_ssim2_resource_plan_reflects_zero_copy_planar_and_maps() {
 }
 
 #[test]
+fn cold_lending_plan_covers_locally_consumed_assessment() {
+    use zenpsy_api::{FrameSpec, OutputDelivery, ResourceQuery, plan_score, score};
+
+    let (w, h) = (128, 96);
+    let reference = core::array::from_fn(|channel| vec![0.25 + channel as f32 * 0.05; w * h]);
+    let candidate = core::array::from_fn(|channel| vec![0.21 + channel as f32 * 0.05; w * h]);
+    let reference = mk_frame(&reference, w as u32, h as u32);
+    let candidate = mk_frame(&candidate, w as u32, h as u32);
+    let query = ResourceQuery::new(FrameSpec::from_frame(&reference))
+        .with_map(MAP_KEY)
+        .with_delivery(OutputDelivery::Lending);
+    let plan = plan_score(&Ssimulacra2, &query).unwrap();
+    let bound = plan
+        .total_host_bytes_for_concurrency(1)
+        .upper_bound_bytes()
+        .unwrap();
+    let usage = allocation_counter::measure(|| {
+        let output = score(
+            &mut Ssimulacra2,
+            &reference,
+            &candidate,
+            EvalOpts::default().with_map(MAP_KEY),
+        )
+        .unwrap();
+        assert_eq!(output.maps().count(), 1);
+    });
+    assert!(
+        usage.bytes_max as u64 <= bound,
+        "{} > {bound}",
+        usage.bytes_max
+    );
+}
+
+#[test]
 fn fast_ssim2_hot_patch_probe_allocates_zero_after_warmup() {
     let (w, h) = (64u32, 64u32);
     let n = (w * h) as usize;
