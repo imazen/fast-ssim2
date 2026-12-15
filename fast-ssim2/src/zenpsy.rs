@@ -430,6 +430,14 @@ fn plan_closed_form(
     let tag = |e: zenpsy_api::whereat::At<MetricError>| helpers::context(e, FAMILY);
     let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
     let max_scales = parent_scales.unwrap_or(6);
+    // Native cold calls fault in code and allocator pages outside the heap
+    // plan. The Linux calibration observed up to 348 KiB on 8x8–1920x1080
+    // score and map calls. Keep this once per process, outside exact buffers.
+    let runtime = if cfg!(target_family = "wasm") {
+        MemoryFootprint::ZERO
+    } else {
+        MemoryFootprint::host_only(MemoryAmount::bounded(0, 512 * 1024))
+    };
 
     match op {
         OperationKind::PrepareReference => {
@@ -445,7 +453,7 @@ fn plan_closed_form(
                 .checked_add(unpack)
                 .ok_or_else(|| res_err(ErrorKind::Resource))?;
             Ok(ResourcePlan::modeled(op)
-                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_context_init(runtime)
                 .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::exact(prep)))
                 .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
                 .with_wall_ms(wall_ms(px, PREPARE_WALL_NS_PER_PX))
@@ -461,7 +469,7 @@ fn plan_closed_form(
                 return Err(res_err(ErrorKind::DimensionMismatch));
             }
             Ok(ResourcePlan::modeled(op)
-                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_context_init(runtime)
                 .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::ZERO))
                 .with_retained(MemoryFootprint::host_only(MemoryAmount::ZERO))
                 .with_wall_ms(0)
@@ -495,7 +503,7 @@ fn plan_closed_form(
             let out = owned_output_bytes(px, want_map, query.delivery())
                 .ok_or_else(|| res_err(ErrorKind::Resource))?;
             Ok(ResourcePlan::modeled(op)
-                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_context_init(runtime)
                 .with_eval_scratch(MemoryFootprint::host_only(scratch))
                 .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out)))
                 .with_wall_ms(wall_ms(px, EVAL_WALL_NS_PER_PX))
@@ -550,7 +558,7 @@ fn plan_closed_form(
             let eval_scratch = MemoryAmount::exact(prep)
                 .max_envelope(MemoryAmount::exact(ret).saturating_add(warm_scratch));
             Ok(ResourcePlan::modeled(op)
-                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_context_init(runtime)
                 .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::exact(prep)))
                 .with_eval_scratch(MemoryFootprint::host_only(eval_scratch))
                 .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out)))
@@ -576,7 +584,7 @@ fn plan_closed_form(
                 .checked_add(unpack)
                 .ok_or_else(|| res_err(ErrorKind::Resource))?;
             Ok(ResourcePlan::modeled(op)
-                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_context_init(runtime)
                 .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::exact(prep)))
                 .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
                 .with_wall_ms(wall_ms(px, PREPARE_WALL_NS_PER_PX + EVAL_WALL_NS_PER_PX))
@@ -610,7 +618,7 @@ fn plan_closed_form(
             let out = owned_output_bytes(px, false, query.delivery())
                 .ok_or_else(|| res_err(ErrorKind::Resource))?;
             Ok(ResourcePlan::modeled(op)
-                .with_context_init(MemoryFootprint::host_only(MemoryAmount::ZERO))
+                .with_context_init(runtime)
                 .with_eval_scratch(MemoryFootprint::host_only(scratch))
                 .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out)))
                 .with_wall_ms(wall_ms(px, EVAL_WALL_NS_PER_PX))

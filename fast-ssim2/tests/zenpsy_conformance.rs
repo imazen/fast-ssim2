@@ -140,10 +140,15 @@ fn fast_ssim2_resource_plan_reflects_zero_copy_planar_and_maps() {
         p_planar.prepare_peak().host(),
         zenpsy_api::MemoryAmount::Exact(_)
     ));
-    assert!(matches!(
-        p_planar.context_init().host(),
-        zenpsy_api::MemoryAmount::Exact(0)
-    ));
+    assert_eq!(p_planar.context_init().host().estimate_bytes(), Some(0));
+    assert_eq!(
+        p_planar.context_init().host().upper_bound_bytes(),
+        Some(if cfg!(target_family = "wasm") {
+            0
+        } else {
+            512 * 1024
+        })
+    );
     assert!(
         map_owned.eval_scratch().host().estimate_bytes().unwrap()
             > score_only.eval_scratch().host().estimate_bytes().unwrap()
