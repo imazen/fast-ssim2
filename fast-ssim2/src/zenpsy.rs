@@ -13,14 +13,17 @@ use crate::incremental::{
 };
 use linear_srgb::default::srgb_u8_to_linear;
 use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
-use zenpsy_api::zenpixels::PixelRect;
+use zenpsy_api::zenpixels::{
+    AlphaMode, ColorSpace, HlgMode, Orientation, PixelRect, Primaries, SampleLayout, SignalRange,
+    Transfer,
+};
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameSpec, FrameView, MapGrid,
-    MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError,
-    MetricId, MetricResult, OperationKind, OutputDelivery, PatchSession, PreparePatchSession,
-    PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan, ResourceQuery, ResultMetricExt,
-    Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind, WarmReference, fail,
-    validate_standard_rgb_spec,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameLayoutSpec, FrameSpec,
+    FrameView, MapGrid, MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint,
+    Metric, MetricError, MetricId, MetricResult, OperationKind, OutputDelivery, PatchSession,
+    PreparePatchSession, PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan,
+    ResourceQuery, ResultMetricExt, Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind,
+    WarmReference, fail, validate_standard_rgb_spec,
 };
 
 const FAMILY: &str = "ssimulacra2";
@@ -126,12 +129,123 @@ enum PlaneSource<'a> {
     Scratch { width: usize, height: usize },
 }
 
+fn is_native_hdr_spec(spec: &FrameSpec) -> bool {
+    if spec.orientation() != Orientation::Identity {
+        return false;
+    }
+    let FrameLayoutSpec::Packed(fmt) = spec.layout() else {
+        return false;
+    };
+    let layout = fmt.layout();
+    match *fmt.color() {
+        ColorSpace::Rgb {
+            primaries,
+            transfer,
+            range: SignalRange::Full,
+            alpha,
+            diffuse_white,
+            ..
+        } => {
+            if !matches!(alpha, AlphaMode::None | AlphaMode::Opaque)
+                || !matches!(
+                    primaries,
+                    Primaries::Bt709 | Primaries::DisplayP3 | Primaries::Bt2020
+                )
+                || diffuse_white.is_some_and(|w| !w.nits().is_finite() || w.nits() <= 0.0)
+            {
+                return false;
+            }
+            match transfer {
+                Transfer::Pq | Transfer::Hlg(HlgMode::Scene) => matches!(
+                    layout,
+                    SampleLayout::RGB8
+                        | SampleLayout::RGBX8
+                        | SampleLayout::BGRX8
+                        | SampleLayout::RGB16
+                        | SampleLayout::RGBF32
+                ),
+                Transfer::Linear if primaries != Primaries::Bt709 || diffuse_white.is_some() => {
+                    layout == SampleLayout::RGBF32
+                }
+                _ => false,
+            }
+        }
+        ColorSpace::Gray {
+            transfer,
+            range: SignalRange::Full,
+            alpha,
+            diffuse_white,
+            ..
+        } => {
+            if !matches!(alpha, AlphaMode::None | AlphaMode::Opaque)
+                || diffuse_white.is_some_and(|w| !w.nits().is_finite() || w.nits() <= 0.0)
+            {
+                return false;
+            }
+            match transfer {
+                Transfer::Pq | Transfer::Hlg(HlgMode::Scene) => matches!(
+                    layout,
+                    SampleLayout::GRAY8 | SampleLayout::GRAY16 | SampleLayout::GRAYF32
+                ),
+                Transfer::Linear if diffuse_white.is_some() => layout == SampleLayout::GRAYF32,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn validate_ssim2_spec(spec: &FrameSpec, min_size: (u32, u32)) -> MetricResult<()> {
+    if is_native_hdr_spec(spec) {
+        let (w, h) = spec.size();
+        if w == 0 || h == 0 {
+            return Err(res_err(ErrorKind::InvalidInput));
+        }
+        if w < min_size.0 || h < min_size.1 {
+            return Err(res_err(ErrorKind::TooSmall));
+        }
+        return Ok(());
+    }
+    validate_standard_rgb_spec(spec, min_size).map_err(|e| helpers::context(e, FAMILY))
+}
+
 fn extract_into_scratch<'a>(
     frame: &FrameView<'a>,
     opts: EvalOpts<'_>,
     min_size: (u32, u32),
     scratch: &mut [Vec<f32>; 3],
 ) -> MetricResult<PlaneSource<'a>> {
+    if let FrameView::Packed(p) = frame
+        && is_native_hdr_spec(&FrameSpec::from_frame(frame))
+    {
+        opts.checkpoint()?;
+        let (w, h) = frame.size();
+        if w == 0 || h == 0 {
+            return Err(res_err(ErrorKind::InvalidInput));
+        }
+        if w < min_size.0 || h < min_size.1 {
+            return Err(res_err(ErrorKind::TooSmall));
+        }
+        if opts
+            .max_pixels()
+            .is_some_and(|cap| u64::from(w) * u64::from(h) > cap)
+        {
+            return Err(res_err(ErrorKind::Resource));
+        }
+        let crate::source::ValidatedInput::Native(nv) = native(crate::source::validate_input(p))?
+        else {
+            return Err(res_err(ErrorKind::UnsupportedInput));
+        };
+        if nv.has_alpha {
+            return Err(res_err(ErrorKind::UnsupportedInput));
+        }
+        let scale = nv.intensity_target / 255.0;
+        native(nv.linearize_into_scaled(0.5, scale, scratch, opts.stop()))?;
+        return Ok(PlaneSource::Scratch {
+            width: w as usize,
+            height: h as usize,
+        });
+    }
     let admitted =
         helpers::validate_rgb(frame, opts, min_size).map_err(|e| helpers::context(e, FAMILY))?;
     let (w, h) = frame.size();
@@ -280,9 +394,11 @@ fn validate_map_opts(opts: EvalOpts<'_>) -> MetricResult<(bool, bool)> {
 
 /// Configured SSIMULACRA2 `zenpsy-api` metric backed by `fast_ssim2::incremental`.
 ///
-/// Supports deterministic full-frame scoring, opt-in `"diffmap"` spatial error
-/// attribution, reusable prepared references, and zero-rollback incremental
-/// [`PatchSession`]s for rate-distortion loops.
+/// Supports deterministic full-frame scoring (SDR sRGB/linear BT.709 plus native
+/// Cloudinary SSIMULACRA2 2.1 HDR PQ/HLG and diffuse-white-anchored linear
+/// BT.709/Display P3/BT.2020), opt-in `"diffmap"` spatial error attribution,
+/// reusable prepared references, and zero-rollback incremental [`PatchSession`]s
+/// for rate-distortion loops.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ssimulacra2;
 
@@ -427,7 +543,6 @@ fn plan_closed_form(
     bound_size: Option<(u32, u32)>,
     parent_scales: Option<usize>,
 ) -> MetricResult<ResourcePlan> {
-    let tag = |e: zenpsy_api::whereat::At<MetricError>| helpers::context(e, FAMILY);
     let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
     let max_scales = parent_scales.unwrap_or(6);
     // Native cold calls fault in code and allocator pages outside the heap
@@ -443,7 +558,7 @@ fn plan_closed_form(
         OperationKind::PrepareReference => {
             let _ = check_map_request(query, true)?;
             let r = query.reference();
-            validate_standard_rgb_spec(r, (8, 8)).map_err(tag)?;
+            validate_ssim2_spec(r, (8, 8))?;
             let px = check_dims(r.width(), r.height(), (8, 8), query)?;
             let (prep_planar, ret) =
                 mem_plan::prepare_ref_bytes(u64::from(r.width()), u64::from(r.height()))
@@ -478,7 +593,7 @@ fn plan_closed_form(
         OperationKind::WarmEvaluate | OperationKind::WarmRegionEvaluate { .. } => {
             let want_map = check_map_request(query, true)?;
             let c = query.candidate().unwrap_or_else(|| query.reference());
-            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            validate_ssim2_spec(c, (8, 8))?;
             let px = check_dims(c.width(), c.height(), (8, 8), query)?;
             if let Some((bw, bh)) = bound_size
                 && c.size() != (bw, bh)
@@ -514,8 +629,8 @@ fn plan_closed_form(
             let want_map = check_map_request(query, true)?;
             let r = query.reference();
             let c = query.candidate().unwrap_or(r);
-            validate_standard_rgb_spec(r, (8, 8)).map_err(tag)?;
-            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            validate_ssim2_spec(r, (8, 8))?;
+            validate_ssim2_spec(c, (8, 8))?;
             let px = check_dims(r.width(), r.height(), (8, 8), query)?;
             if r.size() != c.size() {
                 return Err(res_err(ErrorKind::DimensionMismatch));
@@ -569,7 +684,7 @@ fn plan_closed_form(
         OperationKind::PreparePatchSession => {
             let _ = check_map_request(query, false)?;
             let c = query.candidate().unwrap_or_else(|| query.reference());
-            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            validate_ssim2_spec(c, (8, 8))?;
             let px = check_dims(c.width(), c.height(), (8, 8), query)?;
             if let Some((bw, bh)) = bound_size
                 && c.size() != (bw, bh)
@@ -593,7 +708,7 @@ fn plan_closed_form(
         OperationKind::PatchProbe { region } => {
             let (pw, ph) = bound_size.unwrap_or_else(|| query.reference().size());
             let c = query.candidate().unwrap_or_else(|| query.reference());
-            validate_standard_rgb_spec(c, (1, 1)).map_err(tag)?;
+            validate_ssim2_spec(c, (1, 1))?;
             let px = check_dims(region.width, region.height, (1, 1), query)?;
             if region.x.checked_add(region.width).is_none_or(|e| e > pw)
                 || region.y.checked_add(region.height).is_none_or(|e| e > ph)

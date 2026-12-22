@@ -239,6 +239,65 @@ impl<'a> NativeView<'a> {
         }
         Ok(planes)
     }
+
+    /// Linearize into caller-owned reusable `scratch` planes with an explicit
+    /// intensity multiplier (`intensity_target / 255.0`), rejecting non-finite
+    /// floating-point samples and reserving fallibly (zero steady-state
+    /// allocations when `scratch` capacity is already sufficient).
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn linearize_into_scaled(
+        &self,
+        bg: f32,
+        scale: f32,
+        scratch: &mut [Vec<f32>; 3],
+        stop: &dyn enough::Stop,
+    ) -> Result<(), Ssimulacra2Error> {
+        let n = self
+            .width
+            .checked_mul(self.height)
+            .ok_or(Ssimulacra2Error::AllocationFailed)?;
+        for buf in scratch.iter_mut() {
+            buf.clear();
+            buf.try_reserve(n)
+                .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
+        }
+        let bpp = self.bpp;
+        let check_float = self.bytes == 4;
+        for y in 0..self.height {
+            if y & 63 == 0 {
+                stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+            }
+            let row = self.view.row(y as u32);
+            for px in row[..self.width * bpp].chunks_exact(bpp) {
+                if check_float {
+                    let channels = if self.gray { 1 } else { 3 };
+                    for c in 0..channels {
+                        let off = c * 4;
+                        let v =
+                            f32::from_ne_bytes([px[off], px[off + 1], px[off + 2], px[off + 3]]);
+                        if !v.is_finite() {
+                            return Err(Ssimulacra2Error::InvalidPlanes(
+                                "non-finite sample in native HDR frame",
+                            ));
+                        }
+                    }
+                }
+                let mut rgb = self.decode_pixel(px, bg);
+                if scale != 1.0 {
+                    rgb = [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale];
+                }
+                if !(rgb[0].is_finite() && rgb[1].is_finite() && rgb[2].is_finite()) {
+                    return Err(Ssimulacra2Error::InvalidPlanes(
+                        "non-finite linearized sample in native HDR frame",
+                    ));
+                }
+                scratch[0].push(rgb[0]);
+                scratch[1].push(rgb[1]);
+                scratch[2].push(rgb[2]);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn pq_decode(v: f32) -> f32 {
