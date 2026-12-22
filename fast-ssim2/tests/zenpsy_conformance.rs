@@ -952,4 +952,90 @@ fn fast_ssim2_zenpsy_native_hdr_pq_hlg_and_anchored_linear_match_direct_api() {
         .kind(),
         ErrorKind::UnsupportedInput
     );
+
+    // Opaque 4-channel HDR (RGBA16 Display P3 PQ with AlphaMode::Opaque) and
+    // native SDR zenpixels layouts (RGB16_SRGB, GRAY8_SRGB, BGRA8 Opaque) are
+    // admitted consistently via the shared zenpixels format validator.
+    let rgba16_p3_pq = PixelFormat::new(
+        SampleLayout::RGBA16,
+        ColorSpace::rgb(
+            Primaries::DisplayP3,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::Opaque,
+            None,
+        ),
+    )
+    .unwrap();
+    let expand_rgba16 = |rgb16_bytes: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity((w * h * 8) as usize);
+        for px in rgb16_bytes.as_chunks::<6>().0 {
+            out.extend_from_slice(px);
+            out.extend_from_slice(&65_535u16.to_ne_bytes());
+        }
+        out
+    };
+    let r_rgba16 = PixelBuf::from_bytes(expand_rgba16(&mk_u16(0)), w, h, rgba16_p3_pq.clone())
+        .unwrap()
+        .with_hdr(hdr_meta.clone());
+    let d_rgba16 = PixelBuf::from_bytes(expand_rgba16(&mk_u16(420)), w, h, rgba16_p3_pq)
+        .unwrap()
+        .with_hdr(hdr_meta);
+    let direct_rgba16 = compute_ssimulacra2(&r_rgba16.as_view(), &d_rgba16.as_view()).unwrap();
+    let zenpsy_rgba16 = score(
+        &mut Ssimulacra2,
+        &FrameView::from(r_rgba16.as_view()),
+        &FrameView::from(d_rgba16.as_view()),
+        EvalOpts::new(),
+    )
+    .unwrap()
+    .primary_score()
+    .unwrap()
+    .value;
+    assert!(
+        (zenpsy_rgba16 - direct_rgba16).abs() < 0.05,
+        "rgba16_p3_pq_opaque: zenpsy={zenpsy_rgba16} vs direct={direct_rgba16}"
+    );
+
+    let bgra8_opaque = PixelFormat::new(
+        SampleLayout::BGRA8,
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Srgb,
+            SignalRange::Full,
+            AlphaMode::Opaque,
+            None,
+        ),
+    )
+    .unwrap();
+    let mk_bgra8 = |delta: i32| -> Vec<u8> {
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let wave = (((x / 4) * 3 + (y / 4) * 5) % 5) - 2;
+                let r = (70 + x / 2 + delta * wave).clamp(0, 255) as u8;
+                let g = (80 + y / 2 + delta * wave).clamp(0, 255) as u8;
+                let b = (90 + (x + y) / 4 + delta * wave).clamp(0, 255) as u8;
+                out.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        out
+    };
+    let r_bgra = PixelBuf::from_bytes(mk_bgra8(0), w, h, bgra8_opaque.clone()).unwrap();
+    let d_bgra = PixelBuf::from_bytes(mk_bgra8(4), w, h, bgra8_opaque).unwrap();
+    let direct_bgra = compute_ssimulacra2(&r_bgra.as_view(), &d_bgra.as_view()).unwrap();
+    let zenpsy_bgra = score(
+        &mut Ssimulacra2,
+        &FrameView::from(r_bgra.as_view()),
+        &FrameView::from(d_bgra.as_view()),
+        EvalOpts::new(),
+    )
+    .unwrap()
+    .primary_score()
+    .unwrap()
+    .value;
+    assert!(
+        (zenpsy_bgra - direct_bgra).abs() < 0.05,
+        "bgra8_srgb_opaque: zenpsy={zenpsy_bgra} vs direct={direct_bgra}"
+    );
 }

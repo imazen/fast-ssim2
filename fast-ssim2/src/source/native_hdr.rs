@@ -6,7 +6,65 @@
 //! PQ coefficients and HLG operation order follow bundled libjxl (BSD-3-Clause).
 
 use super::*;
-use zenpixels::Primaries;
+use zenpixels::{ChannelOrder, Primaries, SampleType};
+
+pub(crate) fn validate_native_layout(
+    layout: SampleLayout,
+    primaries: Primaries,
+    transfer: Transfer,
+    diffuse_white: Option<zenpixels::DiffuseWhite>,
+) -> Result<f32, Ssimulacra2Error> {
+    let supported_layout = matches!(
+        layout,
+        SampleLayout::RGB8
+            | SampleLayout::RGBA8
+            | SampleLayout::RGBX8
+            | SampleLayout::BGRA8
+            | SampleLayout::BGRX8
+            | SampleLayout::GRAY8
+            | SampleLayout::RGB16
+            | SampleLayout::RGBA16
+            | SampleLayout::GRAY16
+            | SampleLayout::GRAYA16
+            | SampleLayout::RGBF32
+            | SampleLayout::RGBAF32
+            | SampleLayout::GRAYF32
+            | SampleLayout::GRAYAF32
+    );
+    if !supported_layout {
+        return Err(Ssimulacra2Error::UnsupportedInput(
+            "unsupported native HDR pixel layout",
+        ));
+    }
+    if transfer == Transfer::Linear && layout.sample() != SampleType::F32 {
+        return Err(Ssimulacra2Error::UnsupportedInput(
+            "linear transfer requires an f32 format",
+        ));
+    }
+    let is_gray = matches!(layout.order(), ChannelOrder::Gray | ChannelOrder::GrayAlpha);
+    if !is_gray
+        && !matches!(
+            primaries,
+            Primaries::Bt709 | Primaries::Bt2020 | Primaries::DisplayP3
+        )
+    {
+        return Err(Ssimulacra2Error::UnsupportedInput(
+            "native HDR supports BT.709, BT.2020 and Display P3 primaries",
+        ));
+    }
+    let default_target = match transfer {
+        Transfer::Pq => 10000.0,
+        Transfer::Hlg(_) => 1000.0,
+        _ => 255.0,
+    };
+    let intensity_target = diffuse_white.map_or(default_target, |w| w.nits());
+    if !intensity_target.is_finite() || intensity_target <= 0.0 {
+        return Err(Ssimulacra2Error::UnsupportedInput(
+            "luminance anchor must be finite and positive",
+        ));
+    }
+    Ok(intensity_target)
+}
 
 pub(crate) struct NativeView<'a> {
     view: &'a PixelView<'a>,
@@ -15,89 +73,58 @@ pub(crate) struct NativeView<'a> {
     pub(crate) intensity_target: f32,
     pub(crate) has_alpha: bool,
     premult: bool,
-    bytes: usize,
-    bpp: usize,
-    gray: bool,
-    bgr: bool,
+    layout: SampleLayout,
     transfer: Transfer,
     primaries: Primaries,
 }
 
 impl<'a> NativeView<'a> {
-    pub(crate) fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_validated(
         view: &'a PixelView<'a>,
+        width: usize,
+        height: usize,
+        layout: SampleLayout,
         primaries: Primaries,
         transfer: Transfer,
-        alpha: AlphaMode,
-        diffuse_white: Option<zenpixels::DiffuseWhite>,
-    ) -> Result<Self, Ssimulacra2Error> {
-        let d = view.format();
-        let (bytes, gray, bgr) = match d.layout() {
-            SampleLayout::RGB8 | SampleLayout::RGBA8 | SampleLayout::RGBX8 => (1, false, false),
-            SampleLayout::BGRA8 | SampleLayout::BGRX8 => (1, false, true),
-            SampleLayout::GRAY8 => (1, true, false),
-            SampleLayout::RGB16 | SampleLayout::RGBA16 => (2, false, false),
-            SampleLayout::GRAY16 | SampleLayout::GRAYA16 => (2, true, false),
-            SampleLayout::RGBF32 | SampleLayout::RGBAF32 => (4, false, false),
-            SampleLayout::GRAYF32 | SampleLayout::GRAYAF32 => (4, true, false),
-            _ => {
-                return Err(Ssimulacra2Error::UnsupportedInput(
-                    "unsupported native HDR pixel layout",
-                ));
-            }
-        };
-        if transfer == Transfer::Linear && bytes != 4 {
-            return Err(Ssimulacra2Error::UnsupportedInput(
-                "linear transfer requires an f32 format",
-            ));
-        }
-        if !gray
-            && !matches!(
-                primaries,
-                Primaries::Bt709 | Primaries::Bt2020 | Primaries::DisplayP3
-            )
-        {
-            return Err(Ssimulacra2Error::UnsupportedInput(
-                "native HDR supports BT.709, BT.2020 and Display P3 primaries",
-            ));
-        }
-        let default_target = match transfer {
-            Transfer::Pq => 10000.0,
-            Transfer::Hlg(_) => 1000.0,
-            _ => 255.0,
-        };
-        let intensity_target = diffuse_white.map_or(default_target, |w| w.nits());
-        if !intensity_target.is_finite() || intensity_target <= 0.0 {
-            return Err(Ssimulacra2Error::UnsupportedInput(
-                "luminance anchor must be finite and positive",
-            ));
-        }
-        let (width, height) = (view.width() as usize, view.height() as usize);
-        checked_dimensions(width, height)?;
-        let has_alpha = matches!(alpha, AlphaMode::Straight | AlphaMode::Premultiplied);
-        let premult = alpha == AlphaMode::Premultiplied;
-        Ok(Self {
+        intensity_target: f32,
+        has_alpha: bool,
+        premult: bool,
+    ) -> Self {
+        Self {
             view,
             width,
             height,
             intensity_target,
             has_alpha,
             premult,
-            bytes,
-            bpp: d.layout().bytes_per_pixel(),
-            gray,
-            bgr,
+            layout,
             transfer,
             primaries,
-        })
+        }
+    }
+
+    #[inline]
+    fn is_gray(&self) -> bool {
+        matches!(
+            self.layout.order(),
+            ChannelOrder::Gray | ChannelOrder::GrayAlpha
+        )
+    }
+
+    #[inline]
+    fn is_bgr(&self) -> bool {
+        matches!(self.layout.order(), ChannelOrder::Bgra | ChannelOrder::Bgrx)
     }
 
     #[inline]
     fn decode_pixel(&self, px: &[u8], bg: f32) -> [f32; 3] {
-        let (mut rgb, alpha) = match self.bytes {
-            1 => {
+        let gray = self.is_gray();
+        let bgr = self.is_bgr();
+        let (mut rgb, alpha) = match self.layout.sample() {
+            SampleType::U8 => {
                 let a_u8 = if self.has_alpha {
-                    px[if self.gray { 1 } else { 3 }]
+                    px[if gray { 1 } else { 3 }]
                 } else {
                     255
                 };
@@ -109,19 +136,19 @@ impl<'a> NativeView<'a> {
                     };
                     v as f32 * (1.0 / 255.0)
                 };
-                let rgb = if self.gray {
+                let rgb = if gray {
                     [ch(px[0]); 3]
-                } else if self.bgr {
+                } else if bgr {
                     [ch(px[2]), ch(px[1]), ch(px[0])]
                 } else {
                     [ch(px[0]), ch(px[1]), ch(px[2])]
                 };
                 (rgb, self.has_alpha.then(|| a_u8 as f32 * (1.0 / 255.0)))
             }
-            2 => {
+            SampleType::U16 => {
                 let rd16 = |off: usize| u16::from_ne_bytes([px[off], px[off + 1]]);
                 let a_u16 = if self.has_alpha {
-                    rd16((if self.gray { 1 } else { 3 }) * 2)
+                    rd16((if gray { 1 } else { 3 }) * 2)
                 } else {
                     65535
                 };
@@ -133,9 +160,9 @@ impl<'a> NativeView<'a> {
                     };
                     v as f32 * (1.0 / 65535.0)
                 };
-                let rgb = if self.gray {
+                let rgb = if gray {
                     [ch(rd16(0)); 3]
-                } else if self.bgr {
+                } else if bgr {
                     [ch(rd16(4)), ch(rd16(2)), ch(rd16(0))]
                 } else {
                     [ch(rd16(0)), ch(rd16(2)), ch(rd16(4))]
@@ -147,7 +174,7 @@ impl<'a> NativeView<'a> {
                     f32::from_ne_bytes([px[off], px[off + 1], px[off + 2], px[off + 3]])
                 };
                 let a_f = if self.has_alpha {
-                    rdf((if self.gray { 1 } else { 3 }) * 4)
+                    rdf((if gray { 1 } else { 3 }) * 4)
                 } else {
                     1.0
                 };
@@ -158,9 +185,9 @@ impl<'a> NativeView<'a> {
                         raw
                     }
                 };
-                let rgb = if self.gray {
+                let rgb = if gray {
                     [ch(rdf(0)); 3]
-                } else if self.bgr {
+                } else if bgr {
                     [ch(rdf(8)), ch(rdf(4)), ch(rdf(0))]
                 } else {
                     [ch(rdf(0)), ch(rdf(4)), ch(rdf(8))]
@@ -180,10 +207,10 @@ impl<'a> NativeView<'a> {
                 };
                 rgb.map(|v| scale * pq_decode(v))
             }
-            Transfer::Hlg(_) => hlg_decode(rgb, self.primaries, self.intensity_target, self.gray),
+            Transfer::Hlg(_) => hlg_decode(rgb, self.primaries, self.intensity_target, gray),
             _ => rgb,
         };
-        if !self.gray {
+        if !gray {
             rgb = gamut_to_srgb(rgb, self.primaries);
         }
         rgb
@@ -206,7 +233,7 @@ impl<'a> NativeView<'a> {
             Vec::with_capacity(n),
             Vec::with_capacity(n),
         ];
-        let bpp = self.bpp;
+        let bpp = self.layout.bytes_per_pixel();
         if ow == self.width && oh == self.height {
             for y in 0..self.height {
                 if y & 63 == 0 {
@@ -261,8 +288,9 @@ impl<'a> NativeView<'a> {
             buf.try_reserve(n)
                 .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
         }
-        let bpp = self.bpp;
-        let check_float = self.bytes == 4;
+        let bpp = self.layout.bytes_per_pixel();
+        let check_float = self.layout.sample() == SampleType::F32;
+        let channels = if self.is_gray() { 1 } else { 3 };
         for y in 0..self.height {
             if y & 63 == 0 {
                 stop.check().map_err(Ssimulacra2Error::Cancelled)?;
@@ -270,7 +298,6 @@ impl<'a> NativeView<'a> {
             let row = self.view.row(y as u32);
             for px in row[..self.width * bpp].chunks_exact(bpp) {
                 if check_float {
-                    let channels = if self.gray { 1 } else { 3 };
                     for c in 0..channels {
                         let off = c * 4;
                         let v =

@@ -11,12 +11,8 @@ use crate::incremental::{
     CompareScratch, EvalScratch, IncrementalRef, IncrementalState, LinearPlanes, Rect,
     StridedLinearPlanes, score_from_weighted_sum,
 };
-use linear_srgb::default::srgb_u8_to_linear;
 use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
-use zenpsy_api::zenpixels::{
-    AlphaMode, ColorSpace, HlgMode, Orientation, PixelRect, Primaries, SampleLayout, SignalRange,
-    Transfer,
-};
+use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
     Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameLayoutSpec, FrameSpec,
     FrameView, MapGrid, MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint,
@@ -129,84 +125,27 @@ enum PlaneSource<'a> {
     Scratch { width: usize, height: usize },
 }
 
-fn is_native_hdr_spec(spec: &FrameSpec) -> bool {
-    if spec.orientation() != Orientation::Identity {
-        return false;
-    }
-    let FrameLayoutSpec::Packed(fmt) = spec.layout() else {
-        return false;
-    };
-    let layout = fmt.layout();
-    match *fmt.color() {
-        ColorSpace::Rgb {
-            primaries,
-            transfer,
-            range: SignalRange::Full,
-            alpha,
-            diffuse_white,
-            ..
-        } => {
-            if !matches!(alpha, AlphaMode::None | AlphaMode::Opaque)
-                || !matches!(
-                    primaries,
-                    Primaries::Bt709 | Primaries::DisplayP3 | Primaries::Bt2020
-                )
-                || diffuse_white.is_some_and(|w| !w.nits().is_finite() || w.nits() <= 0.0)
-            {
-                return false;
-            }
-            match transfer {
-                Transfer::Pq | Transfer::Hlg(HlgMode::Scene) => matches!(
-                    layout,
-                    SampleLayout::RGB8
-                        | SampleLayout::RGBX8
-                        | SampleLayout::BGRX8
-                        | SampleLayout::RGB16
-                        | SampleLayout::RGBF32
-                ),
-                Transfer::Linear if primaries != Primaries::Bt709 || diffuse_white.is_some() => {
-                    layout == SampleLayout::RGBF32
-                }
-                _ => false,
-            }
-        }
-        ColorSpace::Gray {
-            transfer,
-            range: SignalRange::Full,
-            alpha,
-            diffuse_white,
-            ..
-        } => {
-            if !matches!(alpha, AlphaMode::None | AlphaMode::Opaque)
-                || diffuse_white.is_some_and(|w| !w.nits().is_finite() || w.nits() <= 0.0)
-            {
-                return false;
-            }
-            match transfer {
-                Transfer::Pq | Transfer::Hlg(HlgMode::Scene) => matches!(
-                    layout,
-                    SampleLayout::GRAY8 | SampleLayout::GRAY16 | SampleLayout::GRAYF32
-                ),
-                Transfer::Linear if diffuse_white.is_some() => layout == SampleLayout::GRAYF32,
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
-
 fn validate_ssim2_spec(spec: &FrameSpec, min_size: (u32, u32)) -> MetricResult<()> {
-    if is_native_hdr_spec(spec) {
-        let (w, h) = spec.size();
-        if w == 0 || h == 0 {
-            return Err(res_err(ErrorKind::InvalidInput));
+    match spec.layout() {
+        FrameLayoutSpec::Packed(fmt) => {
+            let (w, h) = spec.size();
+            if w == 0 || h == 0 {
+                return Err(res_err(ErrorKind::InvalidInput));
+            }
+            let vf = native(crate::source::validate_format(fmt, spec.orientation()))?;
+            if vf.has_alpha() || (!vf.is_native_hdr() && spec.has_hdr()) {
+                return Err(res_err(ErrorKind::UnsupportedInput));
+            }
+            if w < min_size.0 || h < min_size.1 {
+                return Err(res_err(ErrorKind::TooSmall));
+            }
+            Ok(())
         }
-        if w < min_size.0 || h < min_size.1 {
-            return Err(res_err(ErrorKind::TooSmall));
+        FrameLayoutSpec::Planar(_) => {
+            validate_standard_rgb_spec(spec, min_size).map_err(|e| helpers::context(e, FAMILY))
         }
-        return Ok(());
+        _ => Err(res_err(ErrorKind::UnsupportedInput)),
     }
-    validate_standard_rgb_spec(spec, min_size).map_err(|e| helpers::context(e, FAMILY))
 }
 
 fn extract_into_scratch<'a>(
@@ -215,16 +154,11 @@ fn extract_into_scratch<'a>(
     min_size: (u32, u32),
     scratch: &mut [Vec<f32>; 3],
 ) -> MetricResult<PlaneSource<'a>> {
-    if let FrameView::Packed(p) = frame
-        && is_native_hdr_spec(&FrameSpec::from_frame(frame))
-    {
+    if let FrameView::Packed(p) = frame {
         opts.checkpoint()?;
         let (w, h) = frame.size();
         if w == 0 || h == 0 {
             return Err(res_err(ErrorKind::InvalidInput));
-        }
-        if w < min_size.0 || h < min_size.1 {
-            return Err(res_err(ErrorKind::TooSmall));
         }
         if opts
             .max_pixels()
@@ -232,15 +166,22 @@ fn extract_into_scratch<'a>(
         {
             return Err(res_err(ErrorKind::Resource));
         }
-        let crate::source::ValidatedInput::Native(nv) = native(crate::source::validate_input(p))?
-        else {
-            return Err(res_err(ErrorKind::UnsupportedInput));
-        };
-        if nv.has_alpha {
+        let validated = native(crate::source::validate_input(p))?;
+        if validated.has_alpha() || (!validated.is_native_hdr() && !p.hdr().is_empty()) {
             return Err(res_err(ErrorKind::UnsupportedInput));
         }
-        let scale = nv.intensity_target / 255.0;
-        native(nv.linearize_into_scaled(0.5, scale, scratch, opts.stop()))?;
+        if w < min_size.0 || h < min_size.1 {
+            return Err(res_err(ErrorKind::TooSmall));
+        }
+        match validated {
+            crate::source::ValidatedInput::Native(nv) => {
+                let scale = nv.intensity_target / 255.0;
+                native(nv.linearize_into_scaled(0.5, scale, scratch, opts.stop()))?;
+            }
+            crate::source::ValidatedInput::Sdr(sv) => {
+                native(sv.linearize_into_scratch(0.5, scratch, opts.stop()))?;
+            }
+        }
         return Ok(PlaneSource::Scratch {
             width: w as usize,
             height: h as usize,
@@ -293,32 +234,6 @@ fn extract_into_scratch<'a>(
         })?;
     }
     match admitted {
-        RgbInput::Srgb(p) => {
-            for y in 0..h as u32 {
-                let row = p.row(y);
-                for px in row.as_chunks::<3>().0.iter().take(w) {
-                    scratch[0].push(srgb_u8_to_linear(px[0]));
-                    scratch[1].push(srgb_u8_to_linear(px[1]));
-                    scratch[2].push(srgb_u8_to_linear(px[2]));
-                }
-            }
-        }
-        RgbInput::LinearPacked(p) => {
-            for y in 0..h as u32 {
-                let row = p.row(y);
-                for px in row.as_chunks::<12>().0.iter().take(w) {
-                    let r = f32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
-                    let g = f32::from_ne_bytes([px[4], px[5], px[6], px[7]]);
-                    let b = f32::from_ne_bytes([px[8], px[9], px[10], px[11]]);
-                    if !(r.is_finite() && g.is_finite() && b.is_finite()) {
-                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
-                    }
-                    scratch[0].push(r);
-                    scratch[1].push(g);
-                    scratch[2].push(b);
-                }
-            }
-        }
         RgbInput::LinearPlanar(p) => {
             let ps = p.planes();
             for c in 0..3 {
