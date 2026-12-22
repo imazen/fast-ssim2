@@ -9,8 +9,11 @@
 
 use enough::Stop;
 use zenpixels::{
-    AlphaMode, ColorSpace, Orientation, PixelView, Primaries, SampleLayout, SignalRange, Transfer,
+    AlphaMode, ColorSpace, Orientation, PixelFormat, PixelView, Primaries, SampleLayout,
+    SignalRange, Transfer,
 };
+#[cfg(feature = "zenpsy")]
+use zenpixels::{ChannelOrder, SampleType};
 
 use crate::Ssimulacra2Error;
 use crate::pipeline::lut8::LINEAR_LUT_U8;
@@ -129,6 +132,7 @@ pub(crate) fn checked_dimensions(w: usize, h: usize) -> Result<usize, Ssimulacra
     Ok(npix)
 }
 
+#[cfg(feature = "hdr-pu")]
 fn validate_view(view: &PixelView<'_>) -> Result<(), Ssimulacra2Error> {
     if view.orientation() != Orientation::Identity {
         return Err(Ssimulacra2Error::UnsupportedInput(
@@ -193,15 +197,58 @@ fn extract_rgb_or_gray_color(color: &ColorSpace) -> Result<ColorInfo, Ssimulacra
     }
 }
 
-/// Validate `slice` per its [`zenpixels::PixelFormat`] without allocating or
-/// copying any pixel data.
-pub(crate) fn validate_input<'a>(
-    slice: &'a PixelView<'a>,
-) -> Result<ValidatedInput<'a>, Ssimulacra2Error> {
-    validate_view(slice)?;
-    let desc = slice.format();
-    let (w, h) = (slice.width() as usize, slice.height() as usize);
-    checked_dimensions(w, h)?;
+/// Validated [`zenpixels::PixelFormat`] + [`Orientation`] classification shared
+/// between direct `PixelView` ingestion and `zenpsy` resource planning.
+pub(crate) enum ValidatedFormat {
+    Sdr {
+        layout: SampleLayout,
+        transfer: Transfer,
+        has_alpha: bool,
+        premult: bool,
+    },
+    Native {
+        layout: SampleLayout,
+        primaries: Primaries,
+        transfer: Transfer,
+        intensity_target: f32,
+        has_alpha: bool,
+        premult: bool,
+    },
+}
+
+impl ValidatedFormat {
+    #[cfg(feature = "zenpsy")]
+    #[inline]
+    pub(crate) fn has_alpha(&self) -> bool {
+        match self {
+            Self::Sdr { has_alpha, .. } | Self::Native { has_alpha, .. } => *has_alpha,
+        }
+    }
+
+    #[cfg(feature = "zenpsy")]
+    #[inline]
+    pub(crate) fn is_native_hdr(&self) -> bool {
+        matches!(self, Self::Native { .. })
+    }
+}
+
+/// Validate a [`zenpixels::PixelFormat`] and [`Orientation`] directly against
+/// native `zenpixels` descriptors without requiring pixel data or constructing
+/// shadow descriptor copies.
+pub(crate) fn validate_format(
+    desc: &PixelFormat,
+    orientation: Orientation,
+) -> Result<ValidatedFormat, Ssimulacra2Error> {
+    if orientation != Orientation::Identity {
+        return Err(Ssimulacra2Error::UnsupportedInput(
+            "apply orientation before scoring",
+        ));
+    }
+    if matches!(desc.transfer(), Some(Transfer::Hlg(mode)) if mode != zenpixels::HlgMode::Scene) {
+        return Err(Ssimulacra2Error::UnsupportedInput(
+            "native HLG scoring requires scene-referred input",
+        ));
+    }
 
     let ColorInfo {
         primaries: primaries_opt,
@@ -210,6 +257,10 @@ pub(crate) fn validate_input<'a>(
         alpha,
         diffuse_white,
     } = extract_rgb_or_gray_color(desc.color())?;
+
+    let layout = desc.layout();
+    let has_alpha = matches!(alpha, AlphaMode::Straight | AlphaMode::Premultiplied);
+    let premult = alpha == AlphaMode::Premultiplied;
 
     if matches!(transfer, Transfer::Pq | Transfer::Hlg(_))
         || (transfer == Transfer::Linear
@@ -221,8 +272,16 @@ pub(crate) fn validate_input<'a>(
             ));
         }
         let primaries = primaries_opt.unwrap_or(Primaries::Bt709);
-        return native_hdr::NativeView::new(slice, primaries, transfer, alpha, diffuse_white)
-            .map(ValidatedInput::Native);
+        let intensity_target =
+            native_hdr::validate_native_layout(layout, primaries, transfer, diffuse_white)?;
+        return Ok(ValidatedFormat::Native {
+            layout,
+            primaries,
+            transfer,
+            intensity_target,
+            has_alpha,
+            premult,
+        });
     }
 
     // Descriptor gates — reject what the SDR metric can't honestly score.
@@ -236,7 +295,7 @@ pub(crate) fn validate_input<'a>(
         }
         Transfer::Linear => {
             if !matches!(
-                desc.layout(),
+                layout,
                 SampleLayout::RGBAF32
                     | SampleLayout::RGBF32
                     | SampleLayout::GRAYF32
@@ -269,7 +328,6 @@ pub(crate) fn validate_input<'a>(
         ));
     }
 
-    let layout = desc.layout();
     let supported = matches!(
         (layout, transfer),
         (
@@ -300,15 +358,58 @@ pub(crate) fn validate_input<'a>(
         ));
     }
 
-    Ok(ValidatedInput::Sdr(SdrView {
-        view: slice,
-        width: w,
-        height: h,
+    Ok(ValidatedFormat::Sdr {
         layout,
         transfer,
-        has_alpha: matches!(alpha, AlphaMode::Straight | AlphaMode::Premultiplied),
-        premult: alpha == AlphaMode::Premultiplied,
-    }))
+        has_alpha,
+        premult,
+    })
+}
+
+/// Validate `slice` per its [`zenpixels::PixelFormat`] without allocating or
+/// copying any pixel data.
+pub(crate) fn validate_input<'a>(
+    slice: &'a PixelView<'a>,
+) -> Result<ValidatedInput<'a>, Ssimulacra2Error> {
+    let fmt = validate_format(slice.format(), slice.orientation())?;
+    let (w, h) = (slice.width() as usize, slice.height() as usize);
+    checked_dimensions(w, h)?;
+    match fmt {
+        ValidatedFormat::Native {
+            layout,
+            primaries,
+            transfer,
+            intensity_target,
+            has_alpha,
+            premult,
+        } => Ok(ValidatedInput::Native(
+            native_hdr::NativeView::from_validated(
+                slice,
+                w,
+                h,
+                layout,
+                primaries,
+                transfer,
+                intensity_target,
+                has_alpha,
+                premult,
+            ),
+        )),
+        ValidatedFormat::Sdr {
+            layout,
+            transfer,
+            has_alpha,
+            premult,
+        } => Ok(ValidatedInput::Sdr(SdrView {
+            view: slice,
+            width: w,
+            height: h,
+            layout,
+            transfer,
+            has_alpha,
+            premult,
+        })),
+    }
 }
 
 #[inline]
@@ -623,6 +724,57 @@ impl SdrView<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Linearize an opaque SDR [`PixelView`] into caller-owned reusable
+    /// `scratch` planes with fallible reservation and finite-f32 validation
+    /// (zero steady-state allocations when `scratch` capacity is sufficient).
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn linearize_into_scratch(
+        &self,
+        bg: f32,
+        scratch: &mut [Vec<f32>; 3],
+        stop: &dyn enough::Stop,
+    ) -> Result<(), Ssimulacra2Error> {
+        let n = self
+            .width
+            .checked_mul(self.height)
+            .ok_or(Ssimulacra2Error::AllocationFailed)?;
+        for buf in scratch.iter_mut() {
+            buf.clear();
+            buf.try_reserve(n)
+                .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
+        }
+        let bpp = self.layout.bytes_per_pixel();
+        let check_float = self.layout.sample() == SampleType::F32;
+        let is_gray = matches!(
+            self.layout.order(),
+            ChannelOrder::Gray | ChannelOrder::GrayAlpha
+        );
+        let float_channels = if is_gray { 1 } else { 3 };
+        for y in 0..self.height {
+            if y & (LINEARIZE_STOP_ROWS - 1) == 0 {
+                stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+            }
+            let row = self.view.row(y as u32);
+            for px in row[..self.width * bpp].chunks_exact(bpp) {
+                if check_float {
+                    for c in 0..float_channels {
+                        let v = read_f32(&px[c * 4..]);
+                        if !v.is_finite() {
+                            return Err(Ssimulacra2Error::InvalidPlanes(
+                                "non-finite sample in SDR frame",
+                            ));
+                        }
+                    }
+                }
+                let rgb = self.decode_pixel(px, bg);
+                scratch[0].push(rgb[0]);
+                scratch[1].push(rgb[1]);
+                scratch[2].push(rgb[2]);
+            }
+        }
+        Ok(())
     }
 }
 

@@ -11,16 +11,15 @@ use crate::incremental::{
     CompareScratch, EvalScratch, IncrementalRef, IncrementalState, LinearPlanes, Rect,
     StridedLinearPlanes, score_from_weighted_sum,
 };
-use linear_srgb::default::srgb_u8_to_linear;
 use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameSpec, FrameView, MapGrid,
-    MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError,
-    MetricId, MetricResult, OperationKind, OutputDelivery, PatchSession, PreparePatchSession,
-    PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan, ResourceQuery, ResultMetricExt,
-    Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind, WarmReference, fail,
-    validate_standard_rgb_spec,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameLayoutSpec, FrameSpec,
+    FrameView, MapGrid, MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint,
+    Metric, MetricError, MetricId, MetricResult, OperationKind, OutputDelivery, PatchSession,
+    PreparePatchSession, PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan,
+    ResourceQuery, ResultMetricExt, Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind,
+    WarmReference, fail, validate_standard_rgb_spec,
 };
 
 const FAMILY: &str = "ssimulacra2";
@@ -126,12 +125,68 @@ enum PlaneSource<'a> {
     Scratch { width: usize, height: usize },
 }
 
+fn validate_ssim2_spec(spec: &FrameSpec, min_size: (u32, u32)) -> MetricResult<()> {
+    match spec.layout() {
+        FrameLayoutSpec::Packed(fmt) => {
+            let (w, h) = spec.size();
+            if w == 0 || h == 0 {
+                return Err(res_err(ErrorKind::InvalidInput));
+            }
+            let vf = native(crate::source::validate_format(fmt, spec.orientation()))?;
+            if vf.has_alpha() || (!vf.is_native_hdr() && spec.has_hdr()) {
+                return Err(res_err(ErrorKind::UnsupportedInput));
+            }
+            if w < min_size.0 || h < min_size.1 {
+                return Err(res_err(ErrorKind::TooSmall));
+            }
+            Ok(())
+        }
+        FrameLayoutSpec::Planar(_) => {
+            validate_standard_rgb_spec(spec, min_size).map_err(|e| helpers::context(e, FAMILY))
+        }
+        _ => Err(res_err(ErrorKind::UnsupportedInput)),
+    }
+}
+
 fn extract_into_scratch<'a>(
     frame: &FrameView<'a>,
     opts: EvalOpts<'_>,
     min_size: (u32, u32),
     scratch: &mut [Vec<f32>; 3],
 ) -> MetricResult<PlaneSource<'a>> {
+    if let FrameView::Packed(p) = frame {
+        opts.checkpoint()?;
+        let (w, h) = frame.size();
+        if w == 0 || h == 0 {
+            return Err(res_err(ErrorKind::InvalidInput));
+        }
+        if opts
+            .max_pixels()
+            .is_some_and(|cap| u64::from(w) * u64::from(h) > cap)
+        {
+            return Err(res_err(ErrorKind::Resource));
+        }
+        let validated = native(crate::source::validate_input(p))?;
+        if validated.has_alpha() || (!validated.is_native_hdr() && !p.hdr().is_empty()) {
+            return Err(res_err(ErrorKind::UnsupportedInput));
+        }
+        if w < min_size.0 || h < min_size.1 {
+            return Err(res_err(ErrorKind::TooSmall));
+        }
+        match validated {
+            crate::source::ValidatedInput::Native(nv) => {
+                let scale = nv.intensity_target / 255.0;
+                native(nv.linearize_into_scaled(0.5, scale, scratch, opts.stop()))?;
+            }
+            crate::source::ValidatedInput::Sdr(sv) => {
+                native(sv.linearize_into_scratch(0.5, scratch, opts.stop()))?;
+            }
+        }
+        return Ok(PlaneSource::Scratch {
+            width: w as usize,
+            height: h as usize,
+        });
+    }
     let admitted =
         helpers::validate_rgb(frame, opts, min_size).map_err(|e| helpers::context(e, FAMILY))?;
     let (w, h) = frame.size();
@@ -179,32 +234,6 @@ fn extract_into_scratch<'a>(
         })?;
     }
     match admitted {
-        RgbInput::Srgb(p) => {
-            for y in 0..h as u32 {
-                let row = p.row(y);
-                for px in row.as_chunks::<3>().0.iter().take(w) {
-                    scratch[0].push(srgb_u8_to_linear(px[0]));
-                    scratch[1].push(srgb_u8_to_linear(px[1]));
-                    scratch[2].push(srgb_u8_to_linear(px[2]));
-                }
-            }
-        }
-        RgbInput::LinearPacked(p) => {
-            for y in 0..h as u32 {
-                let row = p.row(y);
-                for px in row.as_chunks::<12>().0.iter().take(w) {
-                    let r = f32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
-                    let g = f32::from_ne_bytes([px[4], px[5], px[6], px[7]]);
-                    let b = f32::from_ne_bytes([px[8], px[9], px[10], px[11]]);
-                    if !(r.is_finite() && g.is_finite() && b.is_finite()) {
-                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
-                    }
-                    scratch[0].push(r);
-                    scratch[1].push(g);
-                    scratch[2].push(b);
-                }
-            }
-        }
         RgbInput::LinearPlanar(p) => {
             let ps = p.planes();
             for c in 0..3 {
@@ -280,9 +309,11 @@ fn validate_map_opts(opts: EvalOpts<'_>) -> MetricResult<(bool, bool)> {
 
 /// Configured SSIMULACRA2 `zenpsy-api` metric backed by `fast_ssim2::incremental`.
 ///
-/// Supports deterministic full-frame scoring, opt-in `"diffmap"` spatial error
-/// attribution, reusable prepared references, and zero-rollback incremental
-/// [`PatchSession`]s for rate-distortion loops.
+/// Supports deterministic full-frame scoring (SDR sRGB/linear BT.709 plus native
+/// Cloudinary SSIMULACRA2 2.1 HDR PQ/HLG and diffuse-white-anchored linear
+/// BT.709/Display P3/BT.2020), opt-in `"diffmap"` spatial error attribution,
+/// reusable prepared references, and zero-rollback incremental [`PatchSession`]s
+/// for rate-distortion loops.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ssimulacra2;
 
@@ -427,7 +458,6 @@ fn plan_closed_form(
     bound_size: Option<(u32, u32)>,
     parent_scales: Option<usize>,
 ) -> MetricResult<ResourcePlan> {
-    let tag = |e: zenpsy_api::whereat::At<MetricError>| helpers::context(e, FAMILY);
     let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
     let max_scales = parent_scales.unwrap_or(6);
     // Native cold calls fault in code and allocator pages outside the heap
@@ -443,7 +473,7 @@ fn plan_closed_form(
         OperationKind::PrepareReference => {
             let _ = check_map_request(query, true)?;
             let r = query.reference();
-            validate_standard_rgb_spec(r, (8, 8)).map_err(tag)?;
+            validate_ssim2_spec(r, (8, 8))?;
             let px = check_dims(r.width(), r.height(), (8, 8), query)?;
             let (prep_planar, ret) =
                 mem_plan::prepare_ref_bytes(u64::from(r.width()), u64::from(r.height()))
@@ -478,7 +508,7 @@ fn plan_closed_form(
         OperationKind::WarmEvaluate | OperationKind::WarmRegionEvaluate { .. } => {
             let want_map = check_map_request(query, true)?;
             let c = query.candidate().unwrap_or_else(|| query.reference());
-            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            validate_ssim2_spec(c, (8, 8))?;
             let px = check_dims(c.width(), c.height(), (8, 8), query)?;
             if let Some((bw, bh)) = bound_size
                 && c.size() != (bw, bh)
@@ -514,8 +544,8 @@ fn plan_closed_form(
             let want_map = check_map_request(query, true)?;
             let r = query.reference();
             let c = query.candidate().unwrap_or(r);
-            validate_standard_rgb_spec(r, (8, 8)).map_err(tag)?;
-            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            validate_ssim2_spec(r, (8, 8))?;
+            validate_ssim2_spec(c, (8, 8))?;
             let px = check_dims(r.width(), r.height(), (8, 8), query)?;
             if r.size() != c.size() {
                 return Err(res_err(ErrorKind::DimensionMismatch));
@@ -569,7 +599,7 @@ fn plan_closed_form(
         OperationKind::PreparePatchSession => {
             let _ = check_map_request(query, false)?;
             let c = query.candidate().unwrap_or_else(|| query.reference());
-            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            validate_ssim2_spec(c, (8, 8))?;
             let px = check_dims(c.width(), c.height(), (8, 8), query)?;
             if let Some((bw, bh)) = bound_size
                 && c.size() != (bw, bh)
@@ -593,7 +623,7 @@ fn plan_closed_form(
         OperationKind::PatchProbe { region } => {
             let (pw, ph) = bound_size.unwrap_or_else(|| query.reference().size());
             let c = query.candidate().unwrap_or_else(|| query.reference());
-            validate_standard_rgb_spec(c, (1, 1)).map_err(tag)?;
+            validate_ssim2_spec(c, (1, 1))?;
             let px = check_dims(region.width, region.height, (1, 1), query)?;
             if region.x.checked_add(region.width).is_none_or(|e| e > pw)
                 || region.y.checked_add(region.height).is_none_or(|e| e > ph)
