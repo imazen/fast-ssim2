@@ -1890,8 +1890,9 @@ impl IncrementalRef {
     pub(crate) fn incremental_strided(
         &self,
         initial: StridedLinearPlanes<'_>,
+        stop: &dyn enough::Stop,
     ) -> Result<IncrementalState, Ssimulacra2Error> {
-        IncrementalState::new(self.clone(), initial)
+        IncrementalState::new_with_stop(self.clone(), initial, stop)
     }
 }
 
@@ -1923,6 +1924,15 @@ impl FilteredRows {
             row: [usize::MAX; ROW_SLOTS],
             valid: [(0, 0); ROW_SLOTS],
         }
+    }
+
+    #[inline]
+    fn invalidate_all(&mut self) {
+        if self.planes == 0 {
+            return;
+        }
+        self.row.fill(usize::MAX);
+        self.valid.fill((0, 0));
     }
 
     #[inline]
@@ -2085,6 +2095,29 @@ pub struct Checkpoint {
     sums: Vec<[[(f64, f64); 3]; 3]>,
 }
 
+#[cfg(feature = "zenpsy")]
+impl Checkpoint {
+    #[inline]
+    pub(crate) fn has_rect(&self) -> bool {
+        self.rect.is_some()
+    }
+
+    /// Clear logical contents while retaining allocated vector capacities for reuse.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.rect = None;
+        self.data.clear();
+        self.sums.clear();
+    }
+
+    /// Release heap allocations back to the allocator.
+    pub(crate) fn release(&mut self) {
+        self.rect = None;
+        self.data = Vec::new();
+        self.sums = Vec::new();
+    }
+}
+
 fn save_rect_into(buf: &[f32], w: usize, r: Rect, out: &mut Vec<f32>) {
     if buf.is_empty() || r.is_empty() {
         return;
@@ -2140,6 +2173,15 @@ impl IncrementalState {
         reference: IncrementalRef,
         initial: StridedLinearPlanes<'_>,
     ) -> Result<Self, Ssimulacra2Error> {
+        Self::new_with_stop(reference, initial, &enough::Unstoppable)
+    }
+
+    fn new_with_stop(
+        reference: IncrementalRef,
+        initial: StridedLinearPlanes<'_>,
+        stop: &dyn enough::Stop,
+    ) -> Result<Self, Ssimulacra2Error> {
+        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
         let ref_data = reference.inner;
         if initial.width != ref_data.width || initial.height != ref_data.height {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
@@ -2154,6 +2196,7 @@ impl IncrementalState {
             }
             v
         });
+        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
 
         let w0 = ref_data.width;
         let mut scratch = EvalScratch::default();
@@ -2170,6 +2213,7 @@ impl IncrementalState {
         let mut h_s12 = vec![0.0f32; ref_data.width * ref_data.height];
 
         for (s, rs) in ref_data.scales.iter().enumerate() {
+            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
             let (sw, sh) = (rs.w, rs.h);
             let npix = sw * sh;
             let next_lin = if s + 1 < n_scales {
@@ -2186,6 +2230,9 @@ impl IncrementalState {
             let mut xyb: [Vec<f32>; 3] =
                 [vec![0.0f32; npix], vec![0.0f32; npix], vec![0.0f32; npix]];
             for y in 0..sh {
+                if (y & 31) == 0 {
+                    stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                }
                 let off = y * sw;
                 let (x0, rest) = xyb.split_at_mut(1);
                 let (y0, b0) = rest.split_at_mut(1);
@@ -2211,6 +2258,7 @@ impl IncrementalState {
             let z = &scratch.zeros[..sw];
 
             for c in 0..3 {
+                stop.check().map_err(Ssimulacra2Error::Cancelled)?;
                 let rc = &rs.channels[c];
                 let mp = moment_planes(rc.active);
                 if mp == 0 {
@@ -2224,6 +2272,9 @@ impl IncrementalState {
                 }
                 let xyb2 = &xyb[c];
                 for y in 0..sh {
+                    if (y & 31) == 0 {
+                        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                    }
                     let off = y * sw;
                     scratch.pad[RADIUS..RADIUS + sw].copy_from_slice(&xyb2[off..off + sw]);
                     blur9_h_padded(&scratch.pad, &mut h_mu[off..off + sw]);
@@ -2242,6 +2293,9 @@ impl IncrementalState {
                 }
                 let [ms, ma, md] = &mut maps[c];
                 for y in 0..sh {
+                    if (y & 31) == 0 {
+                        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                    }
                     let off = y * sw;
                     let m_rows: [&[f32]; TAPS] = core::array::from_fn(|k| {
                         let iy = y as isize + k as isize - RADIUS as isize;
@@ -2336,6 +2390,62 @@ impl IncrementalState {
         };
         state.recompute_weighted_sum();
         Ok(state)
+    }
+
+    /// Replace the live candidate frame.
+    ///
+    /// When `stop.may_stop()` is `true`, builds a fresh state and swaps atomically on
+    /// completion so cancellation never leaves committed planes partially overwritten.
+    /// When `stop.may_stop()` is `false`, reuses all allocated multi-scale plane, map,
+    /// and filter buffers in place without allocating full-frame scratch.
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn reset_strided(
+        &mut self,
+        initial: StridedLinearPlanes<'_>,
+        stop: &dyn enough::Stop,
+    ) -> Result<(), Ssimulacra2Error> {
+        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+        if initial.width != self.reference.width || initial.height != self.reference.height {
+            return Err(Ssimulacra2Error::NonMatchingImageDimensions);
+        }
+        if stop.may_stop() {
+            let fresh = Self::new_with_stop(
+                IncrementalRef {
+                    inner: Arc::clone(&self.reference),
+                },
+                initial,
+                stop,
+            )?;
+            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+            *self = fresh;
+            return Ok(());
+        }
+
+        let w0 = self.reference.width;
+        let h0 = self.reference.height;
+
+        // Pre-reserve every row scratch buffer fallibly BEFORE mutating scale-0
+        // planes so an allocation failure cannot leave the session half-updated.
+        ensure_buf(&mut self.scratch.pad, w0 + 2 * RADIUS)?;
+        ensure_buf(&mut self.scratch.tmp_sq, w0)?;
+        ensure_buf(&mut self.scratch.tmp_cr, w0)?;
+        ensure_buf(&mut self.scratch.row_mu2, w0)?;
+        ensure_buf(&mut self.scratch.row_s22, w0)?;
+        ensure_buf(&mut self.scratch.row_s12, w0)?;
+        ensure_buf(&mut self.scratch.zeros, w0)?;
+        for c in 0..3 {
+            ensure_buf(&mut self.scratch.xyb[c], w0)?;
+        }
+
+        // Copy scale-0 linear planes into existing allocated buffers (infallible).
+        for c in 0..3 {
+            let dst = &mut self.scales[0].rgb[c];
+            for y in 0..h0 {
+                dst[y * w0..(y + 1) * w0].copy_from_slice(initial.row(c, y));
+            }
+        }
+
+        self.propagate_from_scale0_with_stop(Rect::full(w0, h0), &enough::Unstoppable)
     }
 
     #[inline]
@@ -2545,6 +2655,194 @@ impl IncrementalState {
         Ok(self.score())
     }
 
+    /// Exact float count required for a checkpoint slice covering `rect`.
+    fn checkpoint_exact_floats(&self, rect: Rect) -> usize {
+        if rect.is_empty() {
+            return 0;
+        }
+        let mut floats = 0usize;
+        let mut r = rect;
+        for (scale, rs) in self.scales.iter().zip(&self.reference.scales) {
+            let r_area = r.width() * r.height();
+            let blurred = r.expand(RADIUS, scale.w, scale.h);
+            let b_area = blurred.width() * blurred.height();
+            floats += r_area * 3;
+            for c in 0..3 {
+                let active = rs.channels[c].active;
+                if moment_planes(active) > 0 {
+                    floats += r_area;
+                    for m in 0..3 {
+                        if active[m] {
+                            floats += b_area;
+                        }
+                    }
+                }
+            }
+            r = r.half(scale.w.div_ceil(2), scale.h.div_ceil(2));
+        }
+        floats
+    }
+
+    /// Capture the multi-scale slice covering `rect` into `checkpoint` (reusing
+    /// its vector capacities when large enough, or reserving exact capacity
+    /// fallibly without doubling). Can later be replayed onto this state via
+    /// [`Self::rollback`] to restore a baseline or commit a precomputed staged patch.
+    pub(crate) fn save_checkpoint_slice(
+        &self,
+        rect: Rect,
+        checkpoint: &mut Checkpoint,
+        stop: &dyn enough::Stop,
+    ) -> Result<(), Ssimulacra2Error> {
+        let stop = stop.may_stop().then_some(stop);
+        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+        let rect = rect.clamp(self.reference.width, self.reference.height);
+        if rect.is_empty() {
+            checkpoint.rect = Some(rect);
+            checkpoint.data.clear();
+            checkpoint.sums.clear();
+            return Ok(());
+        }
+        let total_floats = self.checkpoint_exact_floats(rect);
+        let n_scales = self.scales.len();
+        let reuse_in_place =
+            checkpoint.data.capacity() >= total_floats && checkpoint.sums.capacity() >= n_scales;
+
+        if reuse_in_place {
+            let mut data_tmp = if checkpoint.rect.is_some() && stop.is_some() {
+                let mut v = Vec::new();
+                v.try_reserve_exact(total_floats)
+                    .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
+                Some(v)
+            } else {
+                None
+            };
+            let mut sums_tmp = if data_tmp.is_some() {
+                let mut v = Vec::new();
+                v.try_reserve_exact(n_scales)
+                    .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
+                Some(v)
+            } else {
+                None
+            };
+            let (data_out, sums_out) = match (&mut data_tmp, &mut sums_tmp) {
+                (Some(d), Some(s)) => (d, s),
+                _ => {
+                    checkpoint.rect = None;
+                    checkpoint.data.clear();
+                    checkpoint.sums.clear();
+                    (&mut checkpoint.data, &mut checkpoint.sums)
+                }
+            };
+            let mut r = rect;
+            for (scale, rs) in self.scales.iter().zip(&self.reference.scales) {
+                stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                sums_out.push(scale.sums);
+                let blurred = r.expand(RADIUS, scale.w, scale.h);
+                for c in 0..3 {
+                    save_rect_into(&scale.rgb[c], scale.w, r, data_out);
+                    if moment_planes(rs.channels[c].active) > 0 {
+                        save_rect_into(&scale.xyb[c], scale.w, r, data_out);
+                        for m in 0..3 {
+                            if rs.channels[c].active[m] {
+                                save_rect_into(&scale.maps[c][m], scale.w, blurred, data_out);
+                            }
+                        }
+                    }
+                }
+                r = r.half(scale.w.div_ceil(2), scale.h.div_ceil(2));
+            }
+            debug_assert_eq!(data_out.len(), total_floats);
+            if let (Some(d), Some(s)) = (data_tmp, sums_tmp) {
+                checkpoint.data = d;
+                checkpoint.sums = s;
+            }
+            checkpoint.rect = Some(rect);
+            return Ok(());
+        }
+
+        // If `checkpoint` currently holds a valid staged candidate, allocate the
+        // replacement buffers first so OOM preserves the prior staged candidate.
+        // Otherwise drop old buffers first so old and new never coexist.
+        if checkpoint.rect.is_none() {
+            checkpoint.data = Vec::new();
+            checkpoint.sums = Vec::new();
+        }
+        let mut new_data = Vec::new();
+        new_data
+            .try_reserve_exact(total_floats)
+            .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
+        let mut new_sums = Vec::new();
+        new_sums
+            .try_reserve_exact(n_scales)
+            .map_err(|_| Ssimulacra2Error::AllocationFailed)?;
+        let mut r = rect;
+        for (scale, rs) in self.scales.iter().zip(&self.reference.scales) {
+            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+            new_sums.push(scale.sums);
+            let blurred = r.expand(RADIUS, scale.w, scale.h);
+            for c in 0..3 {
+                save_rect_into(&scale.rgb[c], scale.w, r, &mut new_data);
+                if moment_planes(rs.channels[c].active) > 0 {
+                    save_rect_into(&scale.xyb[c], scale.w, r, &mut new_data);
+                    for m in 0..3 {
+                        if rs.channels[c].active[m] {
+                            save_rect_into(&scale.maps[c][m], scale.w, blurred, &mut new_data);
+                        }
+                    }
+                }
+            }
+            r = r.half(scale.w.div_ceil(2), scale.h.div_ceil(2));
+        }
+        debug_assert_eq!(new_data.len(), total_floats);
+        checkpoint.data = new_data;
+        checkpoint.sums = new_sums;
+        checkpoint.rect = Some(rect);
+        Ok(())
+    }
+
+    /// Save the overwritten slice for `rect` into `checkpoint`, apply `patch`
+    /// in place with cooperative cancellation, and return `(score, weighted_sum)`.
+    /// If cancelled mid-propagation, rolls back cleanly from `checkpoint` before
+    /// returning `Err(Ssimulacra2Error::Cancelled(..))`.
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn apply_patch_checkpointed_strided(
+        &mut self,
+        rect: Rect,
+        patch: StridedLinearPlanes<'_>,
+        checkpoint: &mut Checkpoint,
+        stop: &dyn enough::Stop,
+    ) -> Result<(f64, f64), Ssimulacra2Error> {
+        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+        let rect = rect.clamp(self.reference.width, self.reference.height);
+        if rect.is_empty() {
+            checkpoint.clear();
+            return Ok((self.score(), self.weighted_sum));
+        }
+        if patch.width != rect.width() || patch.height != rect.height() {
+            return Err(Ssimulacra2Error::NonMatchingImageDimensions);
+        }
+        self.save_checkpoint_slice(rect, checkpoint, stop)?;
+        let s0 = &mut self.scales[0];
+        let w0 = s0.w;
+        for c in 0..3 {
+            for dy in 0..rect.height() {
+                if dy & 63 == 0
+                    && let Err(reason) = stop.check()
+                {
+                    self.rollback(checkpoint);
+                    return Err(Ssimulacra2Error::Cancelled(reason));
+                }
+                let y = rect.y0 + dy;
+                s0.rgb[c][y * w0 + rect.x0..y * w0 + rect.x1].copy_from_slice(patch.row(c, dy));
+            }
+        }
+        if let Err(err) = self.propagate_from_scale0_with_stop(rect, stop) {
+            self.rollback(checkpoint);
+            return Err(err);
+        }
+        Ok((self.score(), self.weighted_sum))
+    }
+
     /// Update a full-frame `candidate` image over `rect`, saving overwritten
     /// data into `checkpoint` for exact [`Self::rollback`].
     pub fn update_checkpointed(
@@ -2557,34 +2855,9 @@ impl IncrementalState {
             return Err(Ssimulacra2Error::NonMatchingImageDimensions);
         }
         let rect = rect.clamp(self.reference.width, self.reference.height);
-        checkpoint.rect = Some(rect);
-        checkpoint.data.clear();
-        checkpoint.sums.clear();
+        self.save_checkpoint_slice(rect, checkpoint, &enough::Unstoppable)?;
         if rect.is_empty() {
             return Ok(self.score());
-        }
-
-        let mut r = rect;
-        for (scale, rs) in self.scales.iter().zip(&self.reference.scales) {
-            checkpoint.sums.push(scale.sums);
-            let blurred = r.expand(RADIUS, scale.w, scale.h);
-            for c in 0..3 {
-                save_rect_into(&scale.rgb[c], scale.w, r, &mut checkpoint.data);
-                if moment_planes(rs.channels[c].active) > 0 {
-                    save_rect_into(&scale.xyb[c], scale.w, r, &mut checkpoint.data);
-                    for m in 0..3 {
-                        if rs.channels[c].active[m] {
-                            save_rect_into(
-                                &scale.maps[c][m],
-                                scale.w,
-                                blurred,
-                                &mut checkpoint.data,
-                            );
-                        }
-                    }
-                }
-            }
-            r = r.half(scale.w.div_ceil(2), scale.h.div_ceil(2));
         }
 
         let s0 = &mut self.scales[0];
@@ -2640,28 +2913,48 @@ impl IncrementalState {
         self.recompute_weighted_sum();
     }
 
-    fn propagate_from_scale0(&mut self, mut r: Rect) {
+    fn propagate_from_scale0(&mut self, r: Rect) {
+        let _ = self.propagate_from_scale0_with_stop(r, &enough::Unstoppable);
+    }
+
+    fn propagate_from_scale0_with_stop(
+        &mut self,
+        mut r: Rect,
+        stop: &dyn enough::Stop,
+    ) -> Result<(), Ssimulacra2Error> {
+        let stop = stop.may_stop().then_some(stop);
         let full_replacement = r == Rect::full(self.reference.width, self.reference.height);
         let n_scales = self.scales.len();
         for s in 0..n_scales {
+            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
             if s > 0 {
                 let (prev_slice, cur_slice) = self.scales.split_at_mut(s);
                 let prev = &prev_slice[s - 1];
                 let cur = &mut cur_slice[0];
                 let (pw, ph) = (prev.w, prev.h);
                 let cw = cur.w;
+                let pairs = pw / 2;
+                let end_pairs = r.x1.min(pairs);
+                let has_odd_tail = r.x1 > pairs && r.x0 <= pairs;
                 for c in 0..3 {
                     let src = &prev.rgb[c];
                     let dst = &mut cur.rgb[c];
-                    for oy in r.y0..r.y1 {
+                    for (row_idx, oy) in (r.y0..r.y1).enumerate() {
+                        if row_idx & 63 == 0 {
+                            stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                        }
                         let y0 = (2 * oy).min(ph - 1) * pw;
                         let y1 = (2 * oy + 1).min(ph - 1) * pw;
                         let out_row = &mut dst[oy * cw..];
-                        for ox in r.x0..r.x1 {
-                            let x0 = (2 * ox).min(pw - 1);
-                            let x1 = (2 * ox + 1).min(pw - 1);
+                        for ox in r.x0..end_pairs {
+                            let x0 = 2 * ox;
                             out_row[ox] =
-                                (src[y0 + x0] + src[y0 + x1] + src[y1 + x0] + src[y1 + x1]) * 0.25;
+                                (src[y0 + x0] + src[y0 + x0 + 1] + src[y1 + x0] + src[y1 + x0 + 1])
+                                    * 0.25;
+                        }
+                        if has_odd_tail {
+                            let x0 = pw - 1;
+                            out_row[pairs] = (src[y0 + x0] + src[y1 + x0]) * 0.5;
                         }
                     }
                 }
@@ -2685,7 +2978,10 @@ impl IncrementalState {
                 if self.scratch.xyb[2].len() < rw {
                     self.scratch.xyb[2].resize(rw, 0.0);
                 }
-                for y in r.y0..r.y1 {
+                for (row_idx, y) in (r.y0..r.y1).enumerate() {
+                    if row_idx & 63 == 0 {
+                        stop.check().map_err(Ssimulacra2Error::Cancelled)?;
+                    }
                     let off = y * sw + r.x0;
                     let (x0, rest) = self.scratch.xyb.split_at_mut(1);
                     let (y0, b0) = rest.split_at_mut(1);
@@ -2725,18 +3021,28 @@ impl IncrementalState {
             }
             let z = &self.scratch.zeros[..bw];
 
+            if full_replacement {
+                scale.sums = [[(0.0f64, 0.0f64); 3]; 3];
+            }
+
             for c in 0..3 {
+                stop.check().map_err(Ssimulacra2Error::Cancelled)?;
                 let rc = &rs.channels[c];
                 let mp = moment_planes(rc.active);
                 if mp == 0 {
                     continue;
                 }
                 let filt = &mut scale.filtered[c];
-                filt.invalidate(r.y0..r.y1);
+                if full_replacement {
+                    filt.invalidate_all();
+                } else {
+                    filt.invalidate(r.y0..r.y1);
+                }
                 let [ms, ma, md] = &mut scale.maps[c];
                 const STRIP_ROWS: usize = ROW_SLOTS - 2 * RADIUS - 8; // 48; 48 + 8 = 56 <= 64
                 let mut strip_y0 = blurred.y0;
                 while strip_y0 < blurred.y1 {
+                    stop.check().map_err(Ssimulacra2Error::Cancelled)?;
                     let strip_y1 = (strip_y0 + STRIP_ROWS).min(blurred.y1);
                     let h_rows_start = strip_y0.saturating_sub(RADIUS);
                     let h_rows_end = (strip_y1 + RADIUS).min(sh);
@@ -2787,7 +3093,7 @@ impl IncrementalState {
                         }
                         let d = update_maps_row(
                             rc.active,
-                            true,
+                            !full_replacement,
                             &rc.xyb1[off..off + bw],
                             &rc.mu1[off..off + bw],
                             if rc.active[0] {
@@ -2822,16 +3128,6 @@ impl IncrementalState {
                     }
                     strip_y0 = strip_y1;
                 }
-                if full_replacement {
-                    // Sum the replacement maps directly instead of retaining the
-                    // residual of subtracting the incumbent from its pooled sum.
-                    for (sum, map) in scale.sums[c].iter_mut().zip(&scale.maps[c]) {
-                        *sum = map.iter().fold((0.0, 0.0), |(l1, l4), &v| {
-                            let v = f64::from(v);
-                            (l1 + v, l4 + to_4th(v))
-                        });
-                    }
-                }
             }
 
             if s + 1 < n_scales {
@@ -2840,6 +3136,7 @@ impl IncrementalState {
             }
         }
         self.recompute_weighted_sum();
+        Ok(())
     }
 }
 
@@ -3746,7 +4043,11 @@ fn eval_patch_inner(
                             } else {
                                 base_plane[y1 * sw + x1]
                             };
-                            out_row[ox - next_rect.x0] = (s00 + s10 + s01 + s11) * 0.25;
+                            out_row[ox - next_rect.x0] = if x0 == x1 {
+                                (s00 + s01) * 0.5
+                            } else {
+                                (s00 + s10 + s01 + s11) * 0.25
+                            };
                         }
                         let p_off = 2 * ix0 - cur_rect.x0;
                         let o_off = ix0 - next_rect.x0;
@@ -3781,7 +4082,11 @@ fn eval_patch_inner(
                             } else {
                                 base_plane[y1 * sw + x1]
                             };
-                            out_row[ox - next_rect.x0] = (s00 + s10 + s01 + s11) * 0.25;
+                            out_row[ox - next_rect.x0] = if x0 == x1 {
+                                (s00 + s01) * 0.5
+                            } else {
+                                (s00 + s10 + s01 + s11) * 0.25
+                            };
                         }
                     } else {
                         let y0_in = y0 >= cur_rect.y0 && y0 < cur_rect.y1;
@@ -3811,7 +4116,11 @@ fn eval_patch_inner(
                             } else {
                                 base_plane[y1 * sw + x1]
                             };
-                            out_row[ox - next_rect.x0] = (s00 + s10 + s01 + s11) * 0.25;
+                            out_row[ox - next_rect.x0] = if x0 == x1 {
+                                (s00 + s01) * 0.5
+                            } else {
+                                (s00 + s10 + s01 + s11) * 0.25
+                            };
                         }
                     }
                 }
@@ -4166,6 +4475,61 @@ pub(crate) mod plan {
             .checked_add(cap_bw.checked_mul(5)?)?
             .checked_add(cap_plen.checked_mul(3)?)?;
         elems.checked_mul(F32_BYTES)
+    }
+
+    /// Upper-bound heap bytes for a single [`super::Checkpoint`] covering `(rx, ry, rw, rh)`.
+    pub(crate) fn patch_checkpoint_bytes(
+        parent_w: u64,
+        parent_h: u64,
+        rx: u64,
+        ry: u64,
+        rw: u64,
+        rh: u64,
+    ) -> Option<u64> {
+        let (dims, n_scales) = scale_dims(parent_w, parent_h, MAX_SCALES);
+        let cur_init = Rect::new(
+            rx as usize,
+            ry as usize,
+            (rx + rw) as usize,
+            (ry + rh) as usize,
+        )
+        .clamp(parent_w as usize, parent_h as usize);
+        let mut cur = cur_init;
+        if cur.is_empty() {
+            return Some(0);
+        }
+        let mut floats = 0u64;
+        for (s, &(sw, sh)) in dims[..n_scales].iter().enumerate() {
+            let r_area = (cur.width() as u64).checked_mul(cur.height() as u64)?;
+            let blurred = cur.expand(RADIUS, sw as usize, sh as usize);
+            let b_area = (blurred.width() as u64).checked_mul(blurred.height() as u64)?;
+            floats = floats.checked_add(r_area.checked_mul(3)?)?;
+            for c in 0..3 {
+                let active = active_maps(c, s, n_scales);
+                if moment_planes(active) > 0 {
+                    floats = floats.checked_add(r_area)?;
+                    let active_cnt = active.iter().filter(|&&a| a).count() as u64;
+                    floats = floats.checked_add(b_area.checked_mul(active_cnt)?)?;
+                }
+            }
+            cur = cur.half((sw as usize).div_ceil(2), (sh as usize).div_ceil(2));
+        }
+        // `save_checkpoint_slice` uses `try_reserve_exact`, so live and peak
+        // checkpoint bytes match the exact element count with zero doubling.
+        // Also cover the row scratch buffers (`xyb[0..3]`, `row_*`, `zeros`,
+        // `pad`, `tmp_sq`, `tmp_cr`) grown lazily inside `propagate_from_scale0`.
+        let rw0 = cur_init.width() as u64;
+        let bw0 = cur_init
+            .expand(RADIUS, parent_w as usize, parent_h as usize)
+            .width() as u64;
+        let row_scratch_floats = rw0
+            .checked_mul(3)?
+            .checked_add(bw0.checked_mul(7)?)?
+            .checked_add((RADIUS as u64).checked_mul(2)?)?;
+        let data_bytes = floats.checked_mul(F32_BYTES)?;
+        let sums_bytes = (n_scales as u64).checked_mul(size_of::<[[(f64, f64); 3]; 3]>() as u64)?;
+        let row_bytes = row_scratch_floats.checked_mul(F32_BYTES)?;
+        data_bytes.checked_add(sums_bytes)?.checked_add(row_bytes)
     }
 
     pub(crate) fn ref_scales_count(iref: &super::IncrementalRef) -> usize {

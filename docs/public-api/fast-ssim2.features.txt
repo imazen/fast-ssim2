@@ -15,7 +15,7 @@
 #   free functions                              2
 #   inherent methods                            4
 #   re-exports                                  2
-#   trait roster entries (type × trait)        11
+#   trait roster entries (type × trait)        12
 #   auto-trait-complete types                   4
 #
 # per-module pub lines:
@@ -45,7 +45,7 @@ pub fn compute_ssimulacra2_pu_with_config(&zenpixels::pixel::view::PixelView<'_>
 
 zenpsy::PreparedSsimulacra2: zenpsy_api::metric::PrepareRegion, zenpsy_api::metric::WarmReference, zenpsy_api::patch::PreparePatchSession
 zenpsy::Ssimulacra2: Clone, Copy, Debug, Default, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
-zenpsy::Ssimulacra2PatchSession<'_>: zenpsy_api::patch::PatchSession
+zenpsy::Ssimulacra2PatchSession<'_>: zenpsy_api::patch::PatchSession, zenpsy_api::patch::StagedPatchSession
 zenpsy::Ssimulacra2Region<'_>: zenpsy_api::metric::WarmReference
 
 ## auto traits

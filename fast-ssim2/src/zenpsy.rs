@@ -1,6 +1,6 @@
 //! Opt-in `zenpsy-api` adapter for `fast-ssim2`, exposing full-frame scoring,
 //! reusable prepared references, opt-in `"diffmap"` spatial error attribution,
-//! and stateful zero-rollback [`PatchSession`] incremental RDO.
+//! and stateful [`PatchSession`] / [`StagedPatchSession`] incremental RDO.
 
 /// The shared metric contract and its compatible Zenpixels types.
 pub use zenpsy_api;
@@ -8,18 +8,19 @@ pub use zenpsy_api;
 use crate::Ssimulacra2Error;
 use crate::incremental::plan as mem_plan;
 use crate::incremental::{
-    CompareScratch, EvalScratch, IncrementalRef, IncrementalState, LinearPlanes, Rect,
+    Checkpoint, CompareScratch, EvalScratch, IncrementalRef, IncrementalState, LinearPlanes, Rect,
     StridedLinearPlanes, score_from_weighted_sum,
 };
 use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
     Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameLayoutSpec, FrameSpec,
-    FrameView, MapGrid, MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint,
-    Metric, MetricError, MetricId, MetricResult, OperationKind, OutputDelivery, PatchSession,
-    PreparePatchSession, PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan,
-    ResourceQuery, ResultMetricExt, Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind,
-    WarmReference, fail, validate_standard_rgb_spec,
+    FrameView, InputFormatPreference, MapGrid, MapNormalization, MapRequest, MapView, MemoryAmount,
+    MemoryFootprint, Metric, MetricError, MetricId, MetricResult, OperationKind, OutputDelivery,
+    PatchDecision, PatchSession, PreparePatchSession, PrepareReference, PrepareRegion,
+    ReferenceMemory, ResourcePlan, ResourceQuery, ResultMetricExt, Score, ScoreScale, ScoreSpec,
+    SpatialPooling, StageDecision, StagedPatchSession, StorageKind, WarmReference, fail,
+    validate_standard_rgb_spec,
 };
 
 const FAMILY: &str = "ssimulacra2";
@@ -312,8 +313,10 @@ fn validate_map_opts(opts: EvalOpts<'_>) -> MetricResult<(bool, bool)> {
 /// Supports deterministic full-frame scoring (SDR sRGB/linear BT.709 plus native
 /// Cloudinary SSIMULACRA2 2.1 HDR PQ/HLG and diffuse-white-anchored linear
 /// BT.709/Display P3/BT.2020), opt-in `"diffmap"` spatial error attribution,
-/// reusable prepared references, and zero-rollback incremental [`PatchSession`]s
-/// for rate-distortion loops.
+/// reusable prepared references, and incremental [`PatchSession`] /
+/// [`StagedPatchSession`] RDO loops (`with_probe_patch` is read-only without
+/// rollback; `try_patch` and `stage_patch` use exact checkpoint/rollback so
+/// commits incur zero recomputation).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ssimulacra2;
 
@@ -343,6 +346,8 @@ pub struct Ssimulacra2PatchSession<'a> {
     eval_scratch: EvalScratch,
     compare_scratch: CompareScratch,
     patch_buf: [Vec<f32>; 3],
+    undo_ckpt: Checkpoint,
+    staged_best: Checkpoint,
 }
 
 const PREPARE_WALL_NS_PER_PX: u64 = 11;
@@ -640,11 +645,28 @@ fn plan_closed_form(
                 u64::from(region.height),
             )
             .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let ckpt = mem_plan::patch_checkpoint_bytes(
+                u64::from(pw),
+                u64::from(ph),
+                u64::from(region.x),
+                u64::from(region.y),
+                u64::from(region.width),
+                u64::from(region.height),
+            )
+            .ok_or_else(|| res_err(ErrorKind::Resource))?;
             let unpack = unpack_bytes(c).ok_or_else(|| res_err(ErrorKind::Resource))?;
-            let base = probe
+            let est_base = probe
                 .checked_add(unpack)
                 .ok_or_else(|| res_err(ErrorKind::Resource))?;
-            let scratch = eval_scratch_amount(base, base, false, query.delivery());
+            // Upper bound covers reusable undo + staged-best checkpoints used by
+            // native `try_patch` and `StagedPatchSession`.
+            let bnd_base = est_base
+                .checked_add(
+                    ckpt.checked_mul(2)
+                        .ok_or_else(|| res_err(ErrorKind::Resource))?,
+                )
+                .ok_or_else(|| res_err(ErrorKind::Resource))?;
+            let scratch = eval_scratch_amount(est_base, bnd_base, false, query.delivery());
             let out = owned_output_bytes(px, false, query.delivery())
                 .ok_or_else(|| res_err(ErrorKind::Resource))?;
             Ok(ResourcePlan::modeled(op)
@@ -676,6 +698,10 @@ impl Metric for Ssimulacra2 {
 
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((8, 8))
+    }
+
+    fn preferred_input_format(&self) -> InputFormatPreference {
+        InputFormatPreference::LinearRgbF32Planar
     }
 
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
@@ -776,18 +802,29 @@ impl WarmReference for PreparedSsimulacra2 {
         candidate: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        let (want_map, skip_scores) = validate_map_opts(opts)?;
-        let (w, h) = (self.reference.width(), self.reference.height());
-        let iref = &self.reference;
-        let compare_scratch = &mut self.compare_scratch;
-        let weighted_sum = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
-            opts.checkpoint()?;
-            native(iref.compare_strided_into(planes, compare_scratch, want_map, opts.pulse()))
-        })?;
-        opts.checkpoint()?;
-        let map = want_map.then(|| self.compare_scratch.full_map[..w * h].to_vec());
-        let scores = (!skip_scores).then(|| (score_from_weighted_sum(weighted_sum), weighted_sum));
-        build_assessment(scores, map.map(|m| (m, w, h)))
+        eval_ref_with_scratch(
+            &self.reference,
+            candidate,
+            opts,
+            &mut self.scratch,
+            &mut self.compare_scratch,
+        )
+    }
+
+    fn evaluate_shared(
+        &self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        let mut compare_scratch = CompareScratch::default();
+        eval_ref_with_scratch(
+            &self.reference,
+            candidate,
+            opts,
+            &mut scratch,
+            &mut compare_scratch,
+        )
     }
 
     fn with_evaluation(
@@ -828,6 +865,16 @@ impl WarmReference for PreparedSsimulacra2 {
 
 impl PrepareRegion for PreparedSsimulacra2 {
     type Region<'a> = Ssimulacra2Region<'a>;
+
+    fn region_alignment_pixels(&self) -> Option<u32> {
+        // fast-ssim2 aligns each region to its own pyramid depth
+        // (`1 << (region_scales - 1)`, e.g. 2 px for 8×8, 4 px for 16×16,
+        // 32 px for >=128×128). Returning the parent's worst-case alignment
+        // would reject smaller valid tiles on >=128×128 frames, so leave
+        // parent-level alignment unspecified and let `validate_region` enforce
+        // exact per-region alignment (`ErrorKind::InvalidInput`).
+        None
+    }
 
     fn region_memory(&self, width: u32, height: u32) -> Option<ReferenceMemory> {
         if width < 8
@@ -936,25 +983,31 @@ impl WarmReference for Ssimulacra2Region<'_> {
         candidate: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        let (want_map, skip_scores) = validate_map_opts(opts)?;
-        let (_, _, w, h) = self.rect;
-        let iref = self.reference;
-        let rect = self.rect;
-        let compare_scratch = &mut self.compare_scratch;
-        let weighted_sum = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
-            opts.checkpoint()?;
-            native(iref.compare_region_strided_into(
-                rect,
-                planes,
-                compare_scratch,
-                want_map,
-                opts.pulse(),
-            ))
-        })?;
-        opts.checkpoint()?;
-        let map = want_map.then(|| self.compare_scratch.full_map[..w * h].to_vec());
-        let scores = (!skip_scores).then(|| (score_from_weighted_sum(weighted_sum), weighted_sum));
-        build_assessment(scores, map.map(|m| (m, w, h)))
+        eval_region_with_scratch(
+            self.reference,
+            self.rect,
+            candidate,
+            opts,
+            &mut self.scratch,
+            &mut self.compare_scratch,
+        )
+    }
+
+    fn evaluate_shared(
+        &self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        let mut compare_scratch = CompareScratch::default();
+        eval_region_with_scratch(
+            self.reference,
+            self.rect,
+            candidate,
+            opts,
+            &mut scratch,
+            &mut compare_scratch,
+        )
     }
 
     fn with_evaluation(
@@ -1036,7 +1089,7 @@ impl PreparePatchSession for PreparedSsimulacra2 {
         let mut patch_buf = [Vec::new(), Vec::new(), Vec::new()];
         let state = with_planes(baseline, opts, (8, 8), &mut patch_buf, |planes| {
             opts.checkpoint()?;
-            native(self.reference.incremental_strided(planes))
+            native(self.reference.incremental_strided(planes, opts.pulse()))
         })?;
         for v in &mut patch_buf {
             *v = Vec::new();
@@ -1048,17 +1101,117 @@ impl PreparePatchSession for PreparedSsimulacra2 {
             eval_scratch: EvalScratch::default(),
             compare_scratch: CompareScratch::default(),
             patch_buf,
+            undo_ckpt: Checkpoint::default(),
+            staged_best: Checkpoint::default(),
         })
     }
 }
 
-fn to_rect(r: PixelRect) -> Rect {
-    Rect::new(
-        r.x as usize,
-        r.y as usize,
-        (r.x + r.width) as usize,
-        (r.y + r.height) as usize,
-    )
+fn eval_ref_with_scratch(
+    iref: &IncrementalRef,
+    candidate: &FrameView<'_>,
+    opts: EvalOpts<'_>,
+    scratch: &mut [Vec<f32>; 3],
+    compare_scratch: &mut CompareScratch,
+) -> MetricResult<Assessment> {
+    let (want_map, skip_scores) = validate_map_opts(opts)?;
+    let (w, h) = (iref.width(), iref.height());
+    let weighted_sum = with_planes(candidate, opts, (8, 8), scratch, |planes| {
+        opts.checkpoint()?;
+        native(iref.compare_strided_into(planes, compare_scratch, want_map, opts.pulse()))
+    })?;
+    opts.checkpoint()?;
+    let map = want_map.then(|| compare_scratch.full_map[..w * h].to_vec());
+    let scores = (!skip_scores).then(|| (score_from_weighted_sum(weighted_sum), weighted_sum));
+    build_assessment(scores, map.map(|m| (m, w, h)))
+}
+
+fn eval_region_with_scratch(
+    iref: &IncrementalRef,
+    rect: (usize, usize, usize, usize),
+    candidate: &FrameView<'_>,
+    opts: EvalOpts<'_>,
+    scratch: &mut [Vec<f32>; 3],
+    compare_scratch: &mut CompareScratch,
+) -> MetricResult<Assessment> {
+    let (want_map, skip_scores) = validate_map_opts(opts)?;
+    let (_, _, w, h) = rect;
+    let weighted_sum = with_planes(candidate, opts, (8, 8), scratch, |planes| {
+        opts.checkpoint()?;
+        native(iref.compare_region_strided_into(
+            rect,
+            planes,
+            compare_scratch,
+            want_map,
+            opts.pulse(),
+        ))
+    })?;
+    opts.checkpoint()?;
+    let map = want_map.then(|| compare_scratch.full_map[..w * h].to_vec());
+    let scores = (!skip_scores).then(|| (score_from_weighted_sum(weighted_sum), weighted_sum));
+    build_assessment(scores, map.map(|m| (m, w, h)))
+}
+
+fn validate_speculative_patch_opts(opts: EvalOpts<'_>) -> MetricResult<()> {
+    opts.checkpoint()?;
+    if opts.skip_scores() && !opts.diagnostics() {
+        return Err(res_err(ErrorKind::InvalidConfig));
+    }
+    if !matches!(opts.map_request(), MapRequest::None) {
+        return fail(
+            MetricError::new(ErrorKind::UnsupportedRequest)
+                .with_metric(FAMILY)
+                .with_message("maps are not computed on speculative patch probes"),
+        );
+    }
+    Ok(())
+}
+
+fn checked_patch_rect(r: PixelRect, (w, h): (usize, usize)) -> MetricResult<Rect> {
+    let x0 = r.x as usize;
+    let y0 = r.y as usize;
+    let rw = r.width as usize;
+    let rh = r.height as usize;
+    let x1 = x0
+        .checked_add(rw)
+        .ok_or_else(|| res_err(ErrorKind::DimensionMismatch))?;
+    let y1 = y0
+        .checked_add(rh)
+        .ok_or_else(|| res_err(ErrorKind::DimensionMismatch))?;
+    if rw == 0 || rh == 0 || x1 > w || y1 > h {
+        return Err(res_err(ErrorKind::DimensionMismatch));
+    }
+    Ok(Rect::new(x0, y0, x1, y1))
+}
+
+/// Panic-safe rollback guard: restores `state` from `checkpoint` if dropped
+/// without being disarmed (e.g. if a user `decide` callback unwinds).
+struct RollbackGuard<'a> {
+    state: &'a mut IncrementalState,
+    checkpoint: &'a Checkpoint,
+    armed: bool,
+}
+
+impl<'a> RollbackGuard<'a> {
+    fn new(state: &'a mut IncrementalState, checkpoint: &'a Checkpoint) -> Self {
+        Self {
+            state,
+            checkpoint,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.rollback(self.checkpoint);
+        }
+    }
 }
 
 impl PatchSession for Ssimulacra2PatchSession<'_> {
@@ -1074,6 +1227,8 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         for v in &mut self.patch_buf {
             *v = Vec::new();
         }
+        self.undo_ckpt.release();
+        self.staged_best.release();
     }
 
     fn plan_patch(
@@ -1117,28 +1272,42 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
     ) -> MetricResult<Self::Output> {
         let (want_map, skip_scores) = validate_map_opts(opts)?;
         let iref = self.reference;
-        let new_state = with_planes(baseline, opts, (8, 8), &mut self.patch_buf, |planes| {
-            opts.checkpoint()?;
-            native(iref.incremental_strided(planes))
-        })?;
-        self.state = new_state;
-        let score = self.state.score();
-        let ws = self.state.weighted_sum();
         if want_map {
+            // Keep cancellation and allocation failures atomic across both
+            // state rebuild and map generation.
+            let new_state = with_planes(baseline, opts, (8, 8), &mut self.patch_buf, |planes| {
+                opts.checkpoint()?;
+                native(iref.incremental_strided(planes, opts.pulse()))
+            })?;
             let (w, h) = (iref.width(), iref.height());
-            let planes = native(LinearPlanes::new(self.state.linear_planes(), w, h, w))?;
+            let planes = native(LinearPlanes::new(new_state.linear_planes(), w, h, w))?;
             let mws = native(iref.compare_strided_into(
                 planes.into(),
                 &mut self.compare_scratch,
                 true,
                 opts.pulse(),
             ))?;
-            let map = self.compare_scratch.full_map[..w * h].to_vec();
+            opts.checkpoint()?;
+            let mut map = Vec::new();
+            map.try_reserve_exact(w * h)
+                .map_err(|_| res_err(ErrorKind::Resource))?;
+            map.extend_from_slice(&self.compare_scratch.full_map[..w * h]);
+            let ws = new_state.weighted_sum();
             let scores = (!skip_scores).then(|| (score_from_weighted_sum(mws), ws));
-            build_assessment(scores, Some((map, w, h)))
-        } else {
-            build_assessment(Some((score, ws)), None)
+            let assessment = build_assessment(scores, Some((map, w, h)))?;
+            self.state = new_state;
+            self.staged_best.clear();
+            return Ok(assessment);
         }
+
+        let state = &mut self.state;
+        with_planes(baseline, opts, (8, 8), &mut self.patch_buf, |planes| {
+            native(state.reset_strided(planes, opts.pulse()))
+        })?;
+        self.staged_best.clear();
+        let score = self.state.score();
+        let ws = self.state.weighted_sum();
+        build_assessment(Some((score, ws)), None)
     }
 
     fn probe_patch(
@@ -1147,18 +1316,8 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         patch: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        opts.checkpoint()?;
-        if opts.skip_scores() && !opts.diagnostics() {
-            return Err(res_err(ErrorKind::InvalidConfig));
-        }
-        if !matches!(opts.map_request(), MapRequest::None) {
-            return fail(
-                MetricError::new(ErrorKind::UnsupportedRequest)
-                    .with_metric(FAMILY)
-                    .with_message("maps are not computed on speculative patch probes"),
-            );
-        }
-        let rect = to_rect(region);
+        validate_speculative_patch_opts(opts)?;
+        let rect = checked_patch_rect(region, (self.reference.width(), self.reference.height()))?;
         let state = &mut self.state;
         let eval_scratch = &mut self.eval_scratch;
         let compare_scratch = &mut self.compare_scratch;
@@ -1181,18 +1340,8 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         opts: EvalOpts<'_>,
         consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
     ) -> MetricResult<()> {
-        opts.checkpoint()?;
-        if opts.skip_scores() && !opts.diagnostics() {
-            return Err(res_err(ErrorKind::InvalidConfig));
-        }
-        if !matches!(opts.map_request(), MapRequest::None) {
-            return fail(
-                MetricError::new(ErrorKind::UnsupportedRequest)
-                    .with_metric(FAMILY)
-                    .with_message("maps are not computed on speculative patch probes"),
-            );
-        }
-        let rect = to_rect(region);
+        validate_speculative_patch_opts(opts)?;
+        let rect = checked_patch_rect(region, (self.reference.width(), self.reference.height()))?;
         let state = &mut self.state;
         let eval_scratch = &mut self.eval_scratch;
         let compare_scratch = &mut self.compare_scratch;
@@ -1219,27 +1368,51 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
         let (want_map, skip_scores) = validate_map_opts(opts)?;
-        let rect = to_rect(region);
+        let (w, h) = (self.reference.width(), self.reference.height());
+        let rect = checked_patch_rect(region, (w, h))?;
+        if want_map || opts.pulse().may_stop() {
+            let state = &mut self.state;
+            let undo_ckpt = &mut self.undo_ckpt;
+            let (score, ws) = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+                native(state.apply_patch_checkpointed_strided(
+                    rect,
+                    planes,
+                    undo_ckpt,
+                    opts.pulse(),
+                ))
+            })?;
+            if want_map {
+                let mut guard = RollbackGuard::new(&mut self.state, &self.undo_ckpt);
+                let planes = native(LinearPlanes::new(guard.state.linear_planes(), w, h, w))?;
+                let mws = native(self.reference.compare_strided_into(
+                    planes.into(),
+                    &mut self.compare_scratch,
+                    true,
+                    opts.pulse(),
+                ))?;
+                opts.checkpoint()?;
+                let mut map = Vec::new();
+                map.try_reserve_exact(w * h)
+                    .map_err(|_| res_err(ErrorKind::Resource))?;
+                map.extend_from_slice(&self.compare_scratch.full_map[..w * h]);
+                let scores = (!skip_scores).then(|| (score_from_weighted_sum(mws), ws));
+                let out = build_assessment(scores, Some((map, w, h)))?;
+                guard.disarm();
+                self.staged_best.clear();
+                return Ok(out);
+            }
+            self.staged_best.clear();
+            return build_assessment(Some((score, ws)), None);
+        }
+
         let state = &mut self.state;
         let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+            opts.checkpoint()?;
             native(state.apply_patch_strided(rect, planes))
         })?;
+        self.staged_best.clear();
         let ws = self.state.weighted_sum();
-        if want_map {
-            let (w, h) = (self.reference.width(), self.reference.height());
-            let planes = native(LinearPlanes::new(self.state.linear_planes(), w, h, w))?;
-            let mws = native(self.reference.compare_strided_into(
-                planes.into(),
-                &mut self.compare_scratch,
-                true,
-                opts.pulse(),
-            ))?;
-            let map = self.compare_scratch.full_map[..w * h].to_vec();
-            let scores = (!skip_scores).then(|| (score_from_weighted_sum(mws), ws));
-            build_assessment(scores, Some((map, w, h)))
-        } else {
-            build_assessment(Some((score, ws)), None)
-        }
+        build_assessment(Some((score, ws)), None)
     }
 
     fn with_apply_patch(
@@ -1250,36 +1423,148 @@ impl PatchSession for Ssimulacra2PatchSession<'_> {
         consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
     ) -> MetricResult<()> {
         let (want_map, skip_scores) = validate_map_opts(opts)?;
-        let rect = to_rect(region);
-        let state = &mut self.state;
-        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            native(state.apply_patch_strided(rect, planes))
-        })?;
-        let ws = self.state.weighted_sum();
-        if want_map {
-            let (w, h) = (self.reference.width(), self.reference.height());
-            let planes = native(LinearPlanes::new(self.state.linear_planes(), w, h, w))?;
-            let mws = native(self.reference.compare_strided_into(
-                planes.into(),
-                &mut self.compare_scratch,
-                true,
-                opts.pulse(),
-            ))?;
-            let map = MapView::from_f32(
-                &MAP_SPEC,
-                &self.compare_scratch.full_map[..w * h],
-                w as u32,
-                h as u32,
-            )?;
-            let scores = (!skip_scores).then(|| (score_from_weighted_sum(mws), ws));
-            let eval = MapEval { scores, map };
-            consumer(&EvaluationRef::new(&eval))
-        } else {
+        let (w, h) = (self.reference.width(), self.reference.height());
+        let rect = checked_patch_rect(region, (w, h))?;
+        if want_map || opts.pulse().may_stop() {
+            let state = &mut self.state;
+            let undo_ckpt = &mut self.undo_ckpt;
+            let (score, ws) = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+                native(state.apply_patch_checkpointed_strided(
+                    rect,
+                    planes,
+                    undo_ckpt,
+                    opts.pulse(),
+                ))
+            })?;
+            if want_map {
+                let mut guard = RollbackGuard::new(&mut self.state, &self.undo_ckpt);
+                let planes = native(LinearPlanes::new(guard.state.linear_planes(), w, h, w))?;
+                let mws = native(self.reference.compare_strided_into(
+                    planes.into(),
+                    &mut self.compare_scratch,
+                    true,
+                    opts.pulse(),
+                ))?;
+                opts.checkpoint()?;
+                guard.disarm();
+                self.staged_best.clear();
+                let map = MapView::from_f32(
+                    &MAP_SPEC,
+                    &self.compare_scratch.full_map[..w * h],
+                    w as u32,
+                    h as u32,
+                )?;
+                let scores = (!skip_scores).then(|| (score_from_weighted_sum(mws), ws));
+                let eval = MapEval { scores, map };
+                return consumer(&EvaluationRef::new(&eval));
+            }
+            self.staged_best.clear();
             let eval = ScalarEval {
                 score,
                 weighted_sum: ws,
             };
-            consumer(&EvaluationRef::new(&eval))
+            return consumer(&EvaluationRef::new(&eval));
         }
+
+        let state = &mut self.state;
+        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+            opts.checkpoint()?;
+            native(state.apply_patch_strided(rect, planes))
+        })?;
+        self.staged_best.clear();
+        let ws = self.state.weighted_sum();
+        let eval = ScalarEval {
+            score,
+            weighted_sum: ws,
+        };
+        consumer(&EvaluationRef::new(&eval))
+    }
+
+    fn try_patch(
+        &mut self,
+        region: PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        decide: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<PatchDecision>,
+    ) -> MetricResult<PatchDecision> {
+        validate_speculative_patch_opts(opts)?;
+        let rect = checked_patch_rect(region, (self.reference.width(), self.reference.height()))?;
+        let state = &mut self.state;
+        let undo_ckpt = &mut self.undo_ckpt;
+        let (score, ws) = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+            native(state.apply_patch_checkpointed_strided(rect, planes, undo_ckpt, opts.pulse()))
+        })?;
+        let eval = ScalarEval {
+            score,
+            weighted_sum: ws,
+        };
+        let mut guard = RollbackGuard::new(&mut self.state, &self.undo_ckpt);
+        match decide(&EvaluationRef::new(&eval)) {
+            Ok(PatchDecision::Commit) => {
+                guard.disarm();
+                self.staged_best.clear();
+                Ok(PatchDecision::Commit)
+            }
+            Ok(PatchDecision::Rollback) => Ok(PatchDecision::Rollback),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn as_staged(&self) -> Option<&dyn StagedPatchSession<Output = Self::Output>> {
+        Some(self)
+    }
+
+    fn as_staged_mut(&mut self) -> Option<&mut dyn StagedPatchSession<Output = Self::Output>> {
+        Some(self)
+    }
+}
+
+impl StagedPatchSession for Ssimulacra2PatchSession<'_> {
+    fn has_staged(&self) -> bool {
+        self.staged_best.has_rect()
+    }
+
+    fn stage_patch(
+        &mut self,
+        region: PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        decide: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<StageDecision>,
+    ) -> MetricResult<StageDecision> {
+        validate_speculative_patch_opts(opts)?;
+        let rect = checked_patch_rect(region, (self.reference.width(), self.reference.height()))?;
+        let state = &mut self.state;
+        let undo_ckpt = &mut self.undo_ckpt;
+        let (score, ws) = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+            native(state.apply_patch_checkpointed_strided(rect, planes, undo_ckpt, opts.pulse()))
+        })?;
+        let eval = ScalarEval {
+            score,
+            weighted_sum: ws,
+        };
+        let guard = RollbackGuard::new(&mut self.state, &self.undo_ckpt);
+        let result = decide(&EvaluationRef::new(&eval));
+        if matches!(result, Ok(StageDecision::KeepAsBest)) {
+            native(guard.state.save_checkpoint_slice(
+                rect,
+                &mut self.staged_best,
+                &enough::Unstoppable,
+            ))?;
+        }
+        drop(guard);
+        result
+    }
+
+    fn commit_staged(&mut self) -> MetricResult<()> {
+        if !self.staged_best.has_rect() {
+            return Err(res_err(ErrorKind::InvalidConfig));
+        }
+        self.state.rollback(&self.staged_best);
+        self.staged_best.clear();
+        Ok(())
+    }
+
+    fn discard_staged(&mut self) {
+        self.staged_best.clear();
     }
 }

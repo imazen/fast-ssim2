@@ -17,7 +17,7 @@
 </a>
 
 Fast SIMD-accelerated [SSIMULACRA2](https://github.com/cloudinary/ssimulacra2)
-image quality scoring in safe Rust. Compare two images, or cache a reference
+image quality scoring in Pure safe-Rust. Compare two images, or cache a reference
 for repeated comparisons. Runtime dispatch selects SIMD where available;
 `SimdImpl::Scalar` selects the scalar kernels.
 
@@ -29,16 +29,19 @@ variant.
 ## Zenpixels and incremental scoring
 
 Enable `zenpsy` to score Zenpixels 0.6 packed or planar frames using
-`fast_ssim2::zenpsy::Ssimulacra2` (`zenpsy-api 0.1.1`). Import `FrameView`,
+`fast_ssim2::zenpsy::Ssimulacra2` (`zenpsy-api 0.1.3`). Import `FrameView`,
 `EvalOpts`, and `prepare_reference` from `fast_ssim2::zenpsy::zenpsy_api`. The
-prepared reference supports repeated comparisons, optional `"diffmap"` Euler
-attribution maps (`MapNormalization::AdditiveShare`, `SpatialPooling::Mean`),
-`prepare_region` for zero-copy borrowed parent-cache tile scoring,
-`prepare_patch_session` for evaluating a replacement rectangle before accepting
-it, and exact closed-form pre-allocation resource planning (`plan_score`,
-`plan_prepare`, `plan_eval`, `plan_region`, `plan_patch_session`, `plan_patch`).
-Packed inputs use eligible SDR RGB layouts. The planar path accepts linear-sRGB
-F32 RGB. For native HDR, use the standard scoring APIs described below.
+prepared reference supports repeated and shared concurrent comparisons
+(`evaluate_shared`), optional `"diffmap"` Euler attribution maps
+(`MapNormalization::AdditiveShare`, `SpatialPooling::Mean`, including map-only
+`skip_scores`), `prepare_region` for zero-copy borrowed parent-cache tile
+scoring, `prepare_patch_session` with read-only `with_probe_patch`, native
+checkpoint/rollback `try_patch`, `StagedPatchSession` candidate staging, and
+in-place `reset_candidate` buffer reuse, plus exact closed-form pre-allocation
+resource planning (`plan_score`, `plan_prepare`, `plan_eval`, `plan_region`,
+`plan_patch_session`, `plan_patch`). Preferred input format is
+`LinearRgbF32Planar`; packed SDR sRGB, Display P3, BT.2020, and native HDR
+PQ/HLG/anchored-linear layouts are also accepted directly.
 
 ## Compare images
 

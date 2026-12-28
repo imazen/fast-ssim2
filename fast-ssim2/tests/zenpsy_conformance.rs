@@ -5,14 +5,14 @@ use zenpsy_api::zenpixels::{
     ColorSpace, PixelRect, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleStride, SampleType,
 };
 use zenpsy_api::{
-    DynPrepareReference, Erased, EvalOpts, Evaluation, FrameView, PatchDecision, PatchSession,
-    prepare_reference,
+    DynPrepareReference, Erased, EvalOpts, Evaluation, FrameView, InputFormatPreference, Metric,
+    PatchDecision, PatchSession, StageDecision, prepare_reference,
 };
 use zenpsy_testkit::{
     MetricProfile, assert_conformance, check_erased_resource_plan, check_map_semantics,
-    check_metric, check_patch_resource_plan, check_patch_session, check_prepared,
-    check_prepared_erased, check_prepared_resource_plan, check_region_resource_plan, check_regions,
-    check_resource_plan,
+    check_max_threads_one, check_metric, check_patch_resource_plan, check_patch_session,
+    check_prepare_region, check_prepared, check_prepared_erased, check_prepared_resource_plan,
+    check_region_resource_plan, check_resource_plan, check_staged_patch_session,
 };
 
 fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
@@ -54,10 +54,15 @@ fn fast_ssim2_passes_full_zenpsy_testkit_and_patch_session_conformance() {
         .with_deterministic(true);
 
     let mut m = Ssimulacra2;
+    assert_eq!(
+        m.preferred_input_format(),
+        InputFormatPreference::LinearRgbF32Planar
+    );
     assert_conformance(check_metric(&mut m, &profile));
+    assert_conformance(check_max_threads_one(&mut m, &profile));
     assert_conformance(check_map_semantics(&mut m, &profile));
     assert_conformance(check_prepared(&mut m, &profile));
-    assert_conformance(check_regions(&Ssimulacra2, &profile));
+    assert_conformance(check_prepare_region(&Ssimulacra2, &profile));
     assert_conformance(check_prepared_erased(
         &Erased::new(Ssimulacra2)
             .enable_sync()
@@ -71,6 +76,21 @@ fn fast_ssim2_passes_full_zenpsy_testkit_and_patch_session_conformance() {
         .with_sample_size((64, 64))
         .with_deterministic(true);
     assert_conformance(check_patch_session(&Ssimulacra2, &patch_profile, 1e-10));
+    assert_conformance(check_staged_patch_session(
+        &Ssimulacra2,
+        &patch_profile,
+        1e-10,
+    ));
+
+    // Also verify prepare_region on >=128x128 frames keeps 8x8 and 16x16 tiles accepted
+    // (region_alignment_pixels stays None so smaller tiles aren't rejected by parent alignment).
+    let profile_128 = MetricProfile::new()
+        .with_min_size((8, 8))
+        .with_sample_size((128, 128))
+        .with_primary_map(Some(MAP_KEY))
+        .with_scalar_keys(&[SCORE_KEY, WEIGHTED_SUM_KEY])
+        .with_deterministic(true);
+    assert_conformance(check_prepare_region(&Ssimulacra2, &profile_128));
 
     // Resource planning conformance across cold, prepared, region, patch, and erased paths.
     assert_conformance(check_resource_plan(&Ssimulacra2, &profile));
@@ -230,17 +250,26 @@ fn fast_ssim2_hot_patch_probe_allocates_zero_after_warmup() {
     let rect = PixelRect::new(16, 16, 16, 16);
     let patch_v = cand_v.crop(rect).unwrap();
 
-    // Warm up probe & apply scratch buffers once.
+    // Warm up probe, native try_patch, StagedPatchSession, and apply buffers once.
     sess.with_probe_patch(rect, &patch_v, EvalOpts::new(), &mut |e| {
         assert!(e.score(SCORE_KEY).is_some());
         assert!(e.score(WEIGHTED_SUM_KEY).is_some());
         Ok(())
     })
     .unwrap();
+    sess.try_patch(rect, &patch_v, EvalOpts::new(), &mut |_| {
+        Ok(PatchDecision::Rollback)
+    })
+    .unwrap();
+    sess.stage_patch(rect, &patch_v, EvalOpts::new(), &mut |_| {
+        Ok(StageDecision::KeepAsBest)
+    })
+    .unwrap();
+    sess.commit_staged().unwrap();
     sess.with_apply_patch(rect, &patch_v, EvalOpts::new(), &mut |_| Ok(()))
         .unwrap();
 
-    // Steady-state probe + rollback + commit must allocate 0 bytes!
+    // Steady-state probe + try_patch + staged + commit must allocate 0 bytes!
     let info = allocation_counter::measure(|| {
         sess.with_current(&mut |_| Ok(())).unwrap();
         sess.with_probe_patch(rect, &patch_v, EvalOpts::new(), &mut |_| Ok(()))
@@ -249,6 +278,19 @@ fn fast_ssim2_hot_patch_probe_allocates_zero_after_warmup() {
             Ok(PatchDecision::Rollback)
         })
         .unwrap();
+        sess.try_patch(rect, &patch_v, EvalOpts::new(), &mut |_| {
+            Ok(PatchDecision::Commit)
+        })
+        .unwrap();
+        sess.stage_patch(rect, &patch_v, EvalOpts::new(), &mut |_| {
+            Ok(StageDecision::KeepAsBest)
+        })
+        .unwrap();
+        sess.stage_patch(rect, &patch_v, EvalOpts::new(), &mut |_| {
+            Ok(StageDecision::Discard)
+        })
+        .unwrap();
+        sess.commit_staged().unwrap();
         sess.with_apply_patch(rect, &patch_v, EvalOpts::new(), &mut |_| Ok(()))
             .unwrap();
     });
@@ -1307,4 +1349,560 @@ fn fast_ssim2_zenpsy_native_hdr_pq_hlg_and_anchored_linear_match_direct_api() {
         (zenpsy_bgra - direct_bgra).abs() < 0.05,
         "bgra8_srgb_opaque: zenpsy={zenpsy_bgra} vs direct={direct_bgra}"
     );
+}
+
+#[test]
+fn fast_ssim2_reset_candidate_reuses_buffers_and_is_atomic_on_cancel() {
+    use enough::{Stop, StopReason};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zenpsy_api::how_far::StopOnly;
+    use zenpsy_api::{ErrorKind, PreparePatchSession, PrepareReference, StagedPatchSession};
+
+    struct StopAfter {
+        limit: usize,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Stop for StopAfter {
+        fn check(&self) -> Result<(), StopReason> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if n >= self.limit {
+                Err(StopReason::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn may_stop(&self) -> bool {
+            true
+        }
+    }
+
+    let (w, h) = (64u32, 64u32);
+    let n = (w * h) as usize;
+    let mk = |seed: usize| -> [Vec<f32>; 3] {
+        core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 37 + c * 73 + seed * 19) % 251) as f32) / 300.0)
+                .collect()
+        })
+    };
+    let r_buf = mk(1);
+    let b0_buf = mk(2);
+    let b1_buf = mk(3);
+    let p_buf = mk(4);
+    let ref_v = mk_frame(&r_buf, w, h);
+    let b0_v = mk_frame(&b0_buf, w, h);
+    let b1_v = mk_frame(&b1_buf, w, h);
+    let p_v = mk_frame(&p_buf, w, h);
+
+    let prepared = Ssimulacra2.warm_reference(&ref_v, EvalOpts::new()).unwrap();
+    let mut sess = prepared.warm_patch_session(&b0_v, EvalOpts::new()).unwrap();
+
+    // Non-cancellable reset_candidate reuses IncrementalState + compare_scratch buffers:
+    // warm up once, then verify peak transient bytes stay tiny (only the owned Assessment).
+    let expected_b1 = sess.reset_candidate(&b1_v, EvalOpts::new()).unwrap();
+    let expected_b1_score = expected_b1.primary_score().unwrap().value;
+    let info = allocation_counter::measure(|| {
+        let out = sess.reset_candidate(&b0_v, EvalOpts::new()).unwrap();
+        assert!(out.primary_score().unwrap().value.is_finite());
+    });
+    assert!(
+        info.bytes_max < 4096,
+        "in-place reset_candidate allocated {} peak bytes (expected only small Assessment)",
+        info.bytes_max
+    );
+
+    // Verify out-of-bounds region is rejected cleanly without touching staged state.
+    let rect = PixelRect::new(16, 16, 16, 16);
+    let patch_v = p_v.crop(rect).unwrap();
+    let mut staged_score = 0.0;
+    sess.stage_patch(rect, &patch_v, EvalOpts::new(), &mut |e| {
+        staged_score = e.primary_score().unwrap().value;
+        Ok(StageDecision::KeepAsBest)
+    })
+    .unwrap();
+    assert!(sess.has_staged());
+
+    let oob = PixelRect::new(w, 0, 16, 16);
+    assert_eq!(
+        sess.probe_patch(oob, &patch_v, EvalOpts::new())
+            .err()
+            .unwrap()
+            .error()
+            .kind(),
+        ErrorKind::DimensionMismatch
+    );
+    assert_eq!(
+        sess.try_patch(oob, &patch_v, EvalOpts::new(), &mut |_| {
+            Ok(PatchDecision::Commit)
+        })
+        .err()
+        .unwrap()
+        .error()
+        .kind(),
+        ErrorKind::DimensionMismatch
+    );
+    assert_eq!(
+        sess.stage_patch(oob, &patch_v, EvalOpts::new(), &mut |_| {
+            Ok(StageDecision::KeepAsBest)
+        })
+        .err()
+        .unwrap()
+        .error()
+        .kind(),
+        ErrorKind::DimensionMismatch
+    );
+    assert!(sess.has_staged());
+
+    let mut committed_score = 0.0;
+    sess.with_current(&mut |e| {
+        committed_score = e.primary_score().unwrap().value;
+        Ok(())
+    })
+    .unwrap();
+
+    // Count total stop checkpoints during a cancellable reset_candidate (with and without map),
+    // then cancel at every single checkpoint and verify committed + staged state stay intact.
+    for want_map in [false, true] {
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probe_stop = StopAfter {
+            limit: usize::MAX,
+            calls: Arc::clone(&probe_calls),
+        };
+        let mut probe_sess = prepared.warm_patch_session(&b0_v, EvalOpts::new()).unwrap();
+        let probe_pulse = StopOnly::new(probe_stop);
+        let probe_opts = if want_map {
+            EvalOpts::new().with_map(MAP_KEY).with_pulse(&probe_pulse)
+        } else {
+            EvalOpts::new().with_pulse(&probe_pulse)
+        };
+        let ok = probe_sess.reset_candidate(&b1_v, probe_opts).unwrap();
+        assert_eq!(
+            ok.primary_score().unwrap().value.to_bits(),
+            expected_b1_score.to_bits()
+        );
+        let total_checks = probe_calls.load(Ordering::Relaxed);
+        assert!(total_checks >= 3, "expected multiple stop checkpoints");
+
+        for limit in 1..=total_checks {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let stop = StopAfter { limit, calls };
+            let pulse = StopOnly::new(stop);
+            let opts = if want_map {
+                EvalOpts::new().with_map(MAP_KEY).with_pulse(&pulse)
+            } else {
+                EvalOpts::new().with_pulse(&pulse)
+            };
+            let err = sess
+                .reset_candidate(&b1_v, opts)
+                .err()
+                .expect("expected cancellation");
+            assert_eq!(
+                err.error().kind(),
+                ErrorKind::Stopped(StopReason::Cancelled)
+            );
+            sess.with_current(&mut |e| {
+                assert_eq!(
+                    e.primary_score().unwrap().value.to_bits(),
+                    committed_score.to_bits()
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                sess.has_staged(),
+                "cancelled reset_candidate (want_map={want_map}, limit={limit}) cleared staged state"
+            );
+        }
+    }
+
+    // Committing the still-intact staged candidate produces the exact staged score.
+    sess.commit_staged().unwrap();
+    assert!(!sess.has_staged());
+    sess.with_current(&mut |e| {
+        assert_eq!(
+            e.primary_score().unwrap().value.to_bits(),
+            staged_score.to_bits()
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn fast_ssim2_evaluate_shared_matches_exclusive_across_threads() {
+    use zenpsy_api::WarmReference;
+
+    let (w, h) = (64u32, 64u32);
+    let n = (w * h) as usize;
+    let mk = |seed: usize| -> [Vec<f32>; 3] {
+        core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 29 + c * 61 + seed * 17) % 247) as f32) / 290.0)
+                .collect()
+        })
+    };
+    let r_buf = mk(1);
+    let cands: Vec<[Vec<f32>; 3]> = (2..6).map(mk).collect();
+    let ref_v = mk_frame(&r_buf, w, h);
+
+    let mut prepared = prepare_reference(&Ssimulacra2, &ref_v, EvalOpts::new()).unwrap();
+    let expected: Vec<(u64, Vec<u32>)> = cands
+        .iter()
+        .map(|cb| {
+            let cv = mk_frame(cb, w, h);
+            let out = prepared
+                .evaluate(&cv, EvalOpts::new().with_map(MAP_KEY))
+                .unwrap();
+            let s = out.primary_score().unwrap().value.to_bits();
+            let mv = out.map(MAP_KEY).unwrap();
+            let map: Vec<u32> = (0..h)
+                .flat_map(|y| mv.f32_row(y).unwrap().iter().copied())
+                .map(f32::to_bits)
+                .collect();
+            (s, map)
+        })
+        .collect();
+
+    let tile = PixelRect::new(16, 16, 16, 16);
+    let mut reg = prepared.prepare_region(tile, EvalOpts::new()).unwrap();
+    let expected_reg: Vec<u64> = cands
+        .iter()
+        .map(|cb| {
+            let cv = mk_frame(cb, w, h);
+            let crop = cv.crop(tile).unwrap();
+            reg.evaluate(&crop, EvalOpts::new())
+                .unwrap()
+                .primary_score()
+                .unwrap()
+                .value
+                .to_bits()
+        })
+        .collect();
+
+    std::thread::scope(|scope| {
+        let p_ref = &prepared;
+        let r_ref = &reg;
+        for (idx, cb) in cands.iter().enumerate() {
+            let (exp_s, exp_m) = &expected[idx];
+            let exp_rs = expected_reg[idx];
+            scope.spawn(move || {
+                let cv = mk_frame(cb, w, h);
+                let out = p_ref
+                    .evaluate_shared(&cv, EvalOpts::new().with_map(MAP_KEY))
+                    .unwrap();
+                assert_eq!(out.primary_score().unwrap().value.to_bits(), *exp_s);
+                let mv = out.map(MAP_KEY).unwrap();
+                let got_m: Vec<u32> = (0..h)
+                    .flat_map(|y| mv.f32_row(y).unwrap().iter().copied())
+                    .map(f32::to_bits)
+                    .collect();
+                assert_eq!(got_m, *exp_m);
+
+                let crop = cv.crop(tile).unwrap();
+                let rout = r_ref.evaluate_shared(&crop, EvalOpts::new()).unwrap();
+                assert_eq!(rout.primary_score().unwrap().value.to_bits(), exp_rs);
+            });
+        }
+    });
+}
+
+#[test]
+fn fast_ssim2_small_tiles_on_large_frames_staging_plan_and_odd_width_identity() {
+    use enough::{Stop, StopReason};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zenpsy_api::how_far::StopOnly;
+    use zenpsy_api::{
+        ErrorKind, FrameSpec, OutputDelivery, PreparePatchSession, PrepareReference, ResourceQuery,
+        StagedPatchSession,
+    };
+
+    // B1 regression: 8x8 on 64x64 and 16x16 on 128x128 / 256x256 must remain accepted
+    // by checked prepare_region while genuinely misaligned origins fail InvalidInput.
+    for &(fw, fh, tw, th, tx, ty) in &[
+        (64u32, 64u32, 8u32, 8u32, 8u32, 16u32),
+        (128, 128, 16, 16, 16, 48),
+        (256, 256, 16, 16, 16, 32),
+    ] {
+        let n = (fw * fh) as usize;
+        let r_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 37 + c * 73) % 251) as f32) / 300.0)
+                .collect()
+        });
+        let d_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 41 + c * 59) % 251) as f32) / 300.0)
+                .collect()
+        });
+        let rv = mk_frame(&r_buf, fw, fh);
+        let dv = mk_frame(&d_buf, fw, fh);
+        let prep = prepare_reference(&Ssimulacra2, &rv, EvalOpts::new()).unwrap();
+        assert_eq!(prep.region_alignment_pixels(), None);
+        let tile = PixelRect::new(tx, ty, tw, th);
+        let mut reg = prep.prepare_region(tile, EvalOpts::new()).unwrap();
+        let crop = dv.crop(tile).unwrap();
+        let s = reg
+            .score(&crop, EvalOpts::new())
+            .unwrap()
+            .primary_score()
+            .unwrap()
+            .value;
+        assert!(s.is_finite());
+        let bad = prep.prepare_region(PixelRect::new(1, 0, tw, th), EvalOpts::new());
+        assert_eq!(bad.err().unwrap().error().kind(), ErrorKind::InvalidInput);
+    }
+
+    // S1 regression: staging memory on odd-sized rects (including 60x124 in 512x512)
+    // must stay within plan_patch's upper bound even on first allocation.
+    {
+        let (w, h) = (512u32, 512u32);
+        let n = (w * h) as usize;
+        let r_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 23 + c * 47) % 241) as f32) / 300.0)
+                .collect()
+        });
+        let d_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 31 + c * 53) % 241) as f32) / 300.0)
+                .collect()
+        });
+        let rv = mk_frame(&r_buf, w, h);
+        let dv = mk_frame(&d_buf, w, h);
+        let prep = prepare_reference(&Ssimulacra2, &rv, EvalOpts::new()).unwrap();
+
+        for rect in [
+            PixelRect::new(13, 17, 60, 124),
+            PixelRect::new(0, 0, 64, 64),
+            PixelRect::new(101, 77, 137, 89),
+        ] {
+            let mut sess = prep.prepare_patch_session(&dv, EvalOpts::new()).unwrap();
+            let patch = rv.crop(rect).unwrap();
+            let q = ResourceQuery::new(FrameSpec::from_frame(&rv))
+                .with_candidate(FrameSpec::from_frame(&patch))
+                .with_delivery(OutputDelivery::Lending);
+            let plan = sess.plan_patch(rect, &q).unwrap();
+            let bound = plan.eval_scratch().host().upper_bound_bytes().unwrap();
+            let usage = allocation_counter::measure(|| {
+                sess.stage_patch(rect, &patch, EvalOpts::new(), &mut |_| {
+                    Ok(StageDecision::KeepAsBest)
+                })
+                .unwrap();
+                sess.commit_staged().unwrap();
+            });
+            assert!(
+                usage.bytes_max as u64 <= bound,
+                "rect {rect:?}: peak {} > plan_patch upper bound {bound}",
+                usage.bytes_max
+            );
+        }
+
+        // S5 regression: first non-cancellable reset_candidate allocates zero full-frame scratch.
+        let mut sess = prep.prepare_patch_session(&dv, EvalOpts::new()).unwrap();
+        let usage = allocation_counter::measure(|| {
+            let out = sess.reset_candidate(&rv, EvalOpts::new()).unwrap();
+            assert_eq!(out.primary_score().unwrap().value, 100.0);
+        });
+        assert!(
+            usage.bytes_max < 64 * 1024,
+            "first non-cancellable reset_candidate at 512x512 allocated {} peak bytes (expected < 64 KiB)",
+            usage.bytes_max
+        );
+    }
+
+    // S4 regression: odd / non-multiple-of-8 widths must score exact 100.0 on full-frame
+    // reference patches across probe_patch, try_patch, stage_patch, apply_patch, and reset.
+    for (w, h) in [(33u32, 150u32), (137, 113), (130, 128)] {
+        let n = (w * h) as usize;
+        let r_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 29 + c * 61) % 247) as f32) / 300.0)
+                .collect()
+        });
+        let d_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+            r_buf[c]
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v + if i % 2 == 0 { 0.08 } else { -0.06 }).clamp(0.0, 1.0))
+                .collect()
+        });
+        let rv = mk_frame(&r_buf, w, h);
+        let dv = mk_frame(&d_buf, w, h);
+        let full = PixelRect::new(0, 0, w, h);
+        let prep = prepare_reference(&Ssimulacra2, &rv, EvalOpts::new()).unwrap();
+        let mut sess = prep.prepare_patch_session(&dv, EvalOpts::new()).unwrap();
+
+        let probe_s = sess
+            .probe_patch(full, &rv, EvalOpts::new())
+            .unwrap()
+            .primary_score()
+            .unwrap()
+            .value;
+        let mut try_s = 0.0;
+        sess.try_patch(full, &rv, EvalOpts::new(), &mut |e| {
+            try_s = e.primary_score().unwrap().value;
+            Ok(PatchDecision::Rollback)
+        })
+        .unwrap();
+        let mut stage_s = 0.0;
+        sess.stage_patch(full, &rv, EvalOpts::new(), &mut |e| {
+            stage_s = e.primary_score().unwrap().value;
+            Ok(StageDecision::KeepAsBest)
+        })
+        .unwrap();
+        let apply_s = sess
+            .apply_patch(full, &rv, EvalOpts::new())
+            .unwrap()
+            .primary_score()
+            .unwrap()
+            .value;
+        let reset_s = sess
+            .reset_candidate(&rv, EvalOpts::new())
+            .unwrap()
+            .primary_score()
+            .unwrap()
+            .value;
+        assert_eq!(probe_s, 100.0, "{w}x{h} probe_patch");
+        assert_eq!(try_s, 100.0, "{w}x{h} try_patch");
+        assert_eq!(stage_s, 100.0, "{w}x{h} stage_patch");
+        assert_eq!(apply_s, 100.0, "{w}x{h} apply_patch");
+        assert_eq!(reset_s, 100.0, "{w}x{h} reset_candidate");
+    }
+
+    // S3 + unwind regression: try_patch / stage_patch poll stop during propagation,
+    // roll back cleanly on cancel, and roll back cleanly if decide panics.
+    {
+        struct StopAfter {
+            limit: usize,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Stop for StopAfter {
+            fn check(&self) -> Result<(), StopReason> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) + 1 >= self.limit {
+                    Err(StopReason::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }
+            fn may_stop(&self) -> bool {
+                true
+            }
+        }
+
+        let (w, h) = (128u32, 128u32);
+        let n = (w * h) as usize;
+        let r_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 19 + c * 43) % 251) as f32) / 300.0)
+                .collect()
+        });
+        let d_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 31 + c * 67) % 251) as f32) / 300.0)
+                .collect()
+        });
+        let rv = mk_frame(&r_buf, w, h);
+        let dv = mk_frame(&d_buf, w, h);
+        let full = PixelRect::new(0, 0, w, h);
+        let small = PixelRect::new(16, 16, 16, 16);
+        let small_p = rv.crop(small).unwrap();
+
+        let raw_prep = Ssimulacra2.warm_reference(&rv, EvalOpts::new()).unwrap();
+        let mut sess = raw_prep.warm_patch_session(&dv, EvalOpts::new()).unwrap();
+        let mut staged_score = 0.0;
+        sess.stage_patch(small, &small_p, EvalOpts::new(), &mut |e| {
+            staged_score = e.primary_score().unwrap().value;
+            Ok(StageDecision::KeepAsBest)
+        })
+        .unwrap();
+        let mut base_score = 0.0;
+        sess.with_current(&mut |e| {
+            base_score = e.primary_score().unwrap().value;
+            Ok(())
+        })
+        .unwrap();
+
+        // Count checkpoints during full-frame try_patch, then cancel at mid-propagation.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_pulse = StopOnly::new(StopAfter {
+            limit: usize::MAX,
+            calls: Arc::clone(&calls),
+        });
+        sess.try_patch(
+            full,
+            &rv,
+            EvalOpts::new().with_pulse(&probe_pulse),
+            &mut |_| Ok(PatchDecision::Rollback),
+        )
+        .unwrap();
+        let total = calls.load(Ordering::Relaxed);
+        assert!(
+            total >= 15,
+            "expected fine-grained stop checks in propagate_from_scale0, got {total}"
+        );
+
+        let mid = total / 2;
+        for is_stage in [false, true] {
+            let pulse = StopOnly::new(StopAfter {
+                limit: mid,
+                calls: Arc::new(AtomicUsize::new(0)),
+            });
+            let err = if is_stage {
+                sess.stage_patch(full, &rv, EvalOpts::new().with_pulse(&pulse), &mut |_| {
+                    Ok(StageDecision::KeepAsBest)
+                })
+                .err()
+                .unwrap()
+            } else {
+                sess.try_patch(full, &rv, EvalOpts::new().with_pulse(&pulse), &mut |_| {
+                    Ok(PatchDecision::Commit)
+                })
+                .err()
+                .unwrap()
+            };
+            assert_eq!(
+                err.error().kind(),
+                ErrorKind::Stopped(StopReason::Cancelled)
+            );
+            assert!(sess.has_staged());
+            sess.with_current(&mut |e| {
+                assert_eq!(
+                    e.primary_score().unwrap().value.to_bits(),
+                    base_score.to_bits()
+                );
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Unwind safety: panicking inside decide rolls back cleanly.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sess.try_patch(full, &rv, EvalOpts::new(), &mut |_| {
+                panic!("simulated callback unwind");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(sess.has_staged());
+        sess.with_current(&mut |e| {
+            assert_eq!(
+                e.primary_score().unwrap().value.to_bits(),
+                base_score.to_bits()
+            );
+            Ok(())
+        })
+        .unwrap();
+        sess.commit_staged().unwrap();
+        sess.with_current(&mut |e| {
+            assert_eq!(
+                e.primary_score().unwrap().value.to_bits(),
+                staged_score.to_bits()
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
 }
