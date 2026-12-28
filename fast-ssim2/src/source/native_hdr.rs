@@ -72,6 +72,8 @@ pub(crate) struct NativeView<'a> {
     pub(crate) height: usize,
     pub(crate) intensity_target: f32,
     pub(crate) has_alpha: bool,
+    #[cfg(feature = "zenpsy")]
+    pub(crate) is_hdr_signal: bool,
     premult: bool,
     layout: SampleLayout,
     transfer: Transfer,
@@ -90,13 +92,18 @@ impl<'a> NativeView<'a> {
         intensity_target: f32,
         has_alpha: bool,
         premult: bool,
+        is_hdr_signal: bool,
     ) -> Self {
+        #[cfg(not(feature = "zenpsy"))]
+        let _ = is_hdr_signal;
         Self {
             view,
             width,
             height,
             intensity_target,
             has_alpha,
+            #[cfg(feature = "zenpsy")]
+            is_hdr_signal,
             premult,
             layout,
             transfer,

@@ -133,7 +133,7 @@ fn validate_ssim2_spec(spec: &FrameSpec, min_size: (u32, u32)) -> MetricResult<(
                 return Err(res_err(ErrorKind::InvalidInput));
             }
             let vf = native(crate::source::validate_format(fmt, spec.orientation()))?;
-            if vf.has_alpha() || (!vf.is_native_hdr() && spec.has_hdr()) {
+            if vf.has_alpha() || (!vf.accepts_hdr_metadata() && spec.has_hdr()) {
                 return Err(res_err(ErrorKind::UnsupportedInput));
             }
             if w < min_size.0 || h < min_size.1 {
@@ -167,7 +167,7 @@ fn extract_into_scratch<'a>(
             return Err(res_err(ErrorKind::Resource));
         }
         let validated = native(crate::source::validate_input(p))?;
-        if validated.has_alpha() || (!validated.is_native_hdr() && !p.hdr().is_empty()) {
+        if validated.has_alpha() || (!validated.accepts_hdr_metadata() && !p.hdr().is_empty()) {
             return Err(res_err(ErrorKind::UnsupportedInput));
         }
         if w < min_size.0 || h < min_size.1 {
