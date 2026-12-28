@@ -1152,6 +1152,50 @@ fn fast_ssim2_zenpsy_native_hdr_pq_hlg_and_anchored_linear_match_direct_api() {
         ErrorKind::UnsupportedInput
     );
 
+    // SDR Display P3 / BT.2020 (both sRGB and unanchored Linear) must still
+    // fail closed when carrying HDR static metadata in both plan and score.
+    for (primaries, layout, transfer) in [
+        (Primaries::DisplayP3, SampleLayout::RGB8, Transfer::Srgb),
+        (Primaries::Bt2020, SampleLayout::RGB16, Transfer::Srgb),
+        (Primaries::DisplayP3, SampleLayout::RGBF32, Transfer::Linear),
+        (Primaries::Bt2020, SampleLayout::RGBF32, Transfer::Linear),
+    ] {
+        let fmt = PixelFormat::new(
+            layout,
+            ColorSpace::rgb(
+                primaries,
+                transfer,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ),
+        )
+        .unwrap();
+        let buf = PixelBuf::new(w, h, fmt).unwrap().with_hdr(hdr_meta.clone());
+        let fv = FrameView::from(buf.as_view());
+        assert_eq!(
+            plan_score(
+                &Ssimulacra2,
+                &ResourceQuery::new(FrameSpec::from_frame(&fv))
+            )
+            .err()
+            .unwrap()
+            .error()
+            .kind(),
+            ErrorKind::UnsupportedInput,
+            "SDR {primaries:?} {transfer:?} with HDR metadata must fail plan"
+        );
+        assert_eq!(
+            score(&mut Ssimulacra2, &fv, &fv, EvalOpts::new())
+                .err()
+                .unwrap()
+                .error()
+                .kind(),
+            ErrorKind::UnsupportedInput,
+            "SDR {primaries:?} {transfer:?} with HDR metadata must fail score"
+        );
+    }
+
     let hdr_alpha = PixelFormat::new(
         SampleLayout::RGBA16,
         ColorSpace::rgb(

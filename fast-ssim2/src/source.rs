@@ -66,6 +66,15 @@ impl<'a> ValidatedInput<'a> {
         matches!(self, Self::Native(_))
     }
 
+    #[cfg(feature = "zenpsy")]
+    #[inline]
+    pub(crate) fn accepts_hdr_metadata(&self) -> bool {
+        match self {
+            Self::Sdr(_) => false,
+            Self::Native(n) => n.is_hdr_signal,
+        }
+    }
+
     #[inline]
     pub(crate) fn intensity_target(&self) -> f32 {
         match self {
@@ -213,6 +222,7 @@ pub(crate) enum ValidatedFormat {
         intensity_target: f32,
         has_alpha: bool,
         premult: bool,
+        is_hdr_signal: bool,
     },
 }
 
@@ -227,8 +237,11 @@ impl ValidatedFormat {
 
     #[cfg(feature = "zenpsy")]
     #[inline]
-    pub(crate) fn is_native_hdr(&self) -> bool {
-        matches!(self, Self::Native { .. })
+    pub(crate) fn accepts_hdr_metadata(&self) -> bool {
+        match self {
+            Self::Sdr { .. } => false,
+            Self::Native { is_hdr_signal, .. } => *is_hdr_signal,
+        }
     }
 }
 
@@ -277,6 +290,8 @@ pub(crate) fn validate_format(
         let primaries = primaries_opt.unwrap_or(Primaries::Bt709);
         let intensity_target =
             native_hdr::validate_native_layout(layout, primaries, transfer, diffuse_white)?;
+        let is_hdr_signal =
+            matches!(transfer, Transfer::Pq | Transfer::Hlg(_)) || diffuse_white.is_some();
         return Ok(ValidatedFormat::Native {
             layout,
             primaries,
@@ -284,6 +299,7 @@ pub(crate) fn validate_format(
             intensity_target,
             has_alpha,
             premult,
+            is_hdr_signal,
         });
     }
 
@@ -385,6 +401,7 @@ pub(crate) fn validate_input<'a>(
             intensity_target,
             has_alpha,
             premult,
+            is_hdr_signal,
         } => Ok(ValidatedInput::Native(
             native_hdr::NativeView::from_validated(
                 slice,
@@ -396,6 +413,7 @@ pub(crate) fn validate_input<'a>(
                 intensity_target,
                 has_alpha,
                 premult,
+                is_hdr_signal,
             ),
         )),
         ValidatedFormat::Sdr {
