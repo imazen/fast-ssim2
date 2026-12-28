@@ -5,6 +5,27 @@
 
 ### QUEUED BREAKING CHANGES
 
+## [0.10.2] - Unreleased
+
+### Added
+- Upgrade optional `zenpsy-api` dependency and `zenpsy-testkit` dev-dependency to `0.1.3`.
+- Implement `StagedPatchSession` (`as_staged`, `as_staged_mut`, `stage_patch`, `commit_staged`, `discard_staged`, `has_staged`) and native checkpoint/rollback `PatchSession::try_patch` on `Ssimulacra2PatchSession`, avoiding redundant recomputation on commit with zero steady-state heap allocations. Native `try_patch` speeds up committed patches (~25–35% faster) at the cost of ~1.5–2× higher reject latency; callers with reject-heavy single-probe loops can use read-only `with_probe_patch`.
+- Implement `WarmReference::evaluate_shared(&self)` on `PreparedSsimulacra2` and `Ssimulacra2Region` for concurrent read-only evaluation against a shared prepared reference.
+- Declare `Metric::preferred_input_format() -> InputFormatPreference::LinearRgbF32Planar` on `Ssimulacra2`. (`PreparedSsimulacra2::region_alignment_pixels` stays `None` because valid tile alignment depends on the region's own scale depth, keeping 8×8 and 16×16 tiles accepted on `>= 128×128` frames while `validate_region` rejects misaligned tiles with `ErrorKind::InvalidInput`.)
+- Native Cloudinary SSIMULACRA2 2.1 HDR (PQ, scene-referred HLG, anchored linear RGB, grayscale PQ) and SDR Display P3 / BT.2020 color routing in the `zenpsy` adapter (`#23`, `#24`).
+- Support `MapRequest::NamedSet` and `skip_scores` map-only evaluation in the `zenpsy` adapter (`#22`).
+
+### Changed
+- Reuse allocated `IncrementalState` multi-scale planes and filter ring buffers in place during non-cancellable `Ssimulacra2PatchSession::reset_candidate` with zero extra full-frame scratch, preserving atomic state on cancellation (and on allocation failure during non-cancellable score-only resets and map-bearing patch updates).
+- Reserve exact checkpoint capacity (`try_reserve_exact`) for undo and staged-best checkpoints and account for both (plus row propagation scratch) in `Ssimulacra2PatchSession::plan_patch` upper bounds, plus account for the local assessment in cold lending resource plans.
+
+### Fixed
+- Match the full-frame odd-width right-edge downsampler (`(a + b) * 0.5`) inside incremental `propagate_from_scale0` and `eval_patch_inner`, eliminating near-identity score drift on full-frame patches for frames whose width is odd at any pyramid scale (such as `33×150`, `137×113`, and `130×128`).
+- Check cooperative cancellation (`Stop`) inside incremental patch propagation (`try_patch`, `stage_patch`, `apply_patch`, `with_apply_patch`) and roll back atomically on cancellation, allocation failure, or callback unwind.
+- Reject HDR static metadata on SDR Display P3 and BT.2020 frames consistently across resource planning and evaluation (`#25`).
+- Validate out-of-bounds and empty patch rectangles on `Ssimulacra2PatchSession` before clamping, returning `ErrorKind::DimensionMismatch` cleanly.
+- Bound cold metric runtime residency and switch CI CodeQL analysis to the supported Rust build mode.
+
 ## [0.10.1] - 2026-12-14
 
 ### Added
