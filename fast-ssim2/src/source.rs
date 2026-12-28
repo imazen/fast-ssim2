@@ -265,6 +265,9 @@ pub(crate) fn validate_format(
     if matches!(transfer, Transfer::Pq | Transfer::Hlg(_))
         || (transfer == Transfer::Linear
             && (primaries_opt.is_some_and(|p| p != Primaries::Bt709) || diffuse_white.is_some()))
+        || (transfer == Transfer::Srgb
+            && primaries_opt.is_some_and(|p| matches!(p, Primaries::DisplayP3 | Primaries::Bt2020))
+            && diffuse_white.is_none())
     {
         if range != SignalRange::Full {
             return Err(Ssimulacra2Error::UnsupportedInput(

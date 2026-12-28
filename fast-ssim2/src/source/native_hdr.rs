@@ -208,6 +208,7 @@ impl<'a> NativeView<'a> {
                 rgb.map(|v| scale * pq_decode(v))
             }
             Transfer::Hlg(_) => hlg_decode(rgb, self.primaries, self.intensity_target, gray),
+            Transfer::Srgb => rgb.map(|v| crate::input::srgb_to_linear(v.clamp(0.0, 1.0))),
             _ => rgb,
         };
         if !gray {

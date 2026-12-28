@@ -899,12 +899,211 @@ fn fast_ssim2_zenpsy_native_hdr_pq_hlg_and_anchored_linear_match_direct_api() {
         ErrorKind::InvalidInput
     );
 
-    // SDR Display P3 sRGB still refuses (requires gamut conversion upstream),
-    // and alpha-bearing HDR still refuses (requires explicit alpha normalization).
-    let sdr_p3 = PixelFormat::new(
+    // SDR Display P3 / BT.2020 sRGB route natively via exact sRGB EOTF + gamut
+    // conversion to linear BT.709 with parity against Linear P3/BT.2020 and
+    // zero steady-state allocations, while diffuse_white on sRGB, unknown
+    // primaries, Bt709/Gamma22 transfer, narrow range, and alpha-bearing HDR
+    // remain refused.
+    for primaries in [Primaries::DisplayP3, Primaries::Bt2020] {
+        let srgb_u8_fmt = PixelFormat::new(
+            SampleLayout::RGB8,
+            ColorSpace::rgb(
+                primaries,
+                Transfer::Srgb,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ),
+        )
+        .unwrap();
+        let srgb_u16_fmt = PixelFormat::new(
+            SampleLayout::RGB16,
+            ColorSpace::rgb(
+                primaries,
+                Transfer::Srgb,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ),
+        )
+        .unwrap();
+        let srgb_f32_fmt = PixelFormat::new(
+            SampleLayout::RGBF32,
+            ColorSpace::rgb(
+                primaries,
+                Transfer::Srgb,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ),
+        )
+        .unwrap();
+        let lin_fmt = PixelFormat::new(
+            SampleLayout::RGBF32,
+            ColorSpace::rgb(
+                primaries,
+                Transfer::Linear,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ),
+        )
+        .unwrap();
+        let u8_r: Vec<[u8; 3]> = (0..(w * h) as usize)
+            .map(|i| {
+                [
+                    ((i * 19 + 7) % 256) as u8,
+                    ((i * 37 + 13) % 256) as u8,
+                    ((i * 53 + 29) % 256) as u8,
+                ]
+            })
+            .collect();
+        let u8_c: Vec<[u8; 3]> = u8_r
+            .iter()
+            .map(|p| [p[0].saturating_add(4), p[1].saturating_sub(3), p[2]])
+            .collect();
+        let u16_r: Vec<[u16; 3]> = u8_r.iter().map(|p| p.map(|v| u16::from(v) * 257)).collect();
+        let u16_c: Vec<[u16; 3]> = u8_c.iter().map(|p| p.map(|v| u16::from(v) * 257)).collect();
+        let sf32_r: Vec<[f32; 3]> = u8_r
+            .iter()
+            .map(|p| p.map(|v| f32::from(v) * (1.0 / 255.0)))
+            .collect();
+        let sf32_c: Vec<[f32; 3]> = u8_c
+            .iter()
+            .map(|p| p.map(|v| f32::from(v) * (1.0 / 255.0)))
+            .collect();
+        let lin_r: Vec<[f32; 3]> = sf32_r
+            .iter()
+            .map(|p| p.map(linear_srgb::default::srgb_to_linear))
+            .collect();
+        let lin_c: Vec<[f32; 3]> = sf32_c
+            .iter()
+            .map(|p| p.map(linear_srgb::default::srgb_to_linear))
+            .collect();
+        let lin16_r: Vec<[f32; 3]> = u16_r
+            .iter()
+            .map(|p| {
+                p.map(|v| linear_srgb::default::srgb_to_linear(f32::from(v) * (1.0 / 65535.0)))
+            })
+            .collect();
+        let lin16_c: Vec<[f32; 3]> = u16_c
+            .iter()
+            .map(|p| {
+                p.map(|v| linear_srgb::default::srgb_to_linear(f32::from(v) * (1.0 / 65535.0)))
+            })
+            .collect();
+        fn pv<'a>(
+            bytes: &'a [u8],
+            w: u32,
+            h: u32,
+            bpp: usize,
+            fmt: &'a PixelFormat,
+        ) -> FrameView<'a> {
+            FrameView::from(
+                zenpsy_api::zenpixels::PixelView::new(bytes, w, h, w as usize * bpp, fmt).unwrap(),
+            )
+        }
+        let oracle = score(
+            &mut Ssimulacra2,
+            &pv(bytemuck::cast_slice(&lin_r), w, h, 12, &lin_fmt),
+            &pv(bytemuck::cast_slice(&lin_c), w, h, 12, &lin_fmt),
+            EvalOpts::new(),
+        )
+        .unwrap()
+        .scores()
+        .next()
+        .unwrap()
+        .value;
+        let oracle16 = score(
+            &mut Ssimulacra2,
+            &pv(bytemuck::cast_slice(&lin16_r), w, h, 12, &lin_fmt),
+            &pv(bytemuck::cast_slice(&lin16_c), w, h, 12, &lin_fmt),
+            EvalOpts::new(),
+        )
+        .unwrap()
+        .scores()
+        .next()
+        .unwrap()
+        .value;
+        for (name, r_bytes, c_bytes, bpp, fmt, expected) in [
+            (
+                "RGB8",
+                bytemuck::cast_slice::<_, u8>(&u8_r),
+                bytemuck::cast_slice::<_, u8>(&u8_c),
+                3,
+                &srgb_u8_fmt,
+                oracle,
+            ),
+            (
+                "RGB16",
+                bytemuck::cast_slice::<_, u8>(&u16_r),
+                bytemuck::cast_slice::<_, u8>(&u16_c),
+                6,
+                &srgb_u16_fmt,
+                oracle16,
+            ),
+            (
+                "RGBF32",
+                bytemuck::cast_slice::<_, u8>(&sf32_r),
+                bytemuck::cast_slice::<_, u8>(&sf32_c),
+                12,
+                &srgb_f32_fmt,
+                oracle,
+            ),
+        ] {
+            let rf = pv(r_bytes, w, h, bpp, fmt);
+            let cf = pv(c_bytes, w, h, bpp, fmt);
+            let mut warm = prepare_reference(&Ssimulacra2, &rf, EvalOpts::new()).unwrap();
+            warm.with_evaluation(&cf, EvalOpts::new(), &mut |_| Ok(()))
+                .unwrap();
+            let info = allocation_counter::measure(|| {
+                warm.with_evaluation(&cf, EvalOpts::new(), &mut |ev| {
+                    let s = ev.primary_score().unwrap().value;
+                    assert!(
+                        (s - expected).abs() < 1e-4,
+                        "{primaries:?} {name}: {s} != {expected}"
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            });
+            assert_eq!(
+                info.count_total, 0,
+                "{primaries:?} {name} allocated {info:?}"
+            );
+        }
+    }
+
+    let sdr_p3_dw = PixelFormat::new(
         SampleLayout::RGB8,
         ColorSpace::rgb(
             Primaries::DisplayP3,
+            Transfer::Srgb,
+            SignalRange::Full,
+            AlphaMode::None,
+            DiffuseWhite::new(203.0),
+        ),
+    )
+    .unwrap();
+    let sdr_p3_dw_buf = PixelBuf::new(w, h, sdr_p3_dw).unwrap();
+    assert_eq!(
+        score(
+            &mut Ssimulacra2,
+            &FrameView::from(sdr_p3_dw_buf.as_view()),
+            &FrameView::from(sdr_p3_dw_buf.as_view()),
+            EvalOpts::new(),
+        )
+        .err()
+        .unwrap()
+        .error()
+        .kind(),
+        ErrorKind::UnsupportedInput
+    );
+
+    let sdr_unknown = PixelFormat::new(
+        SampleLayout::RGB8,
+        ColorSpace::rgb(
+            Primaries::Unknown,
             Transfer::Srgb,
             SignalRange::Full,
             AlphaMode::None,
@@ -912,12 +1111,38 @@ fn fast_ssim2_zenpsy_native_hdr_pq_hlg_and_anchored_linear_match_direct_api() {
         ),
     )
     .unwrap();
-    let sdr_p3_buf = PixelBuf::new(w, h, sdr_p3).unwrap();
+    let sdr_unknown_buf = PixelBuf::new(w, h, sdr_unknown).unwrap();
     assert_eq!(
         score(
             &mut Ssimulacra2,
-            &FrameView::from(sdr_p3_buf.as_view()),
-            &FrameView::from(sdr_p3_buf.as_view()),
+            &FrameView::from(sdr_unknown_buf.as_view()),
+            &FrameView::from(sdr_unknown_buf.as_view()),
+            EvalOpts::new(),
+        )
+        .err()
+        .unwrap()
+        .error()
+        .kind(),
+        ErrorKind::UnsupportedInput
+    );
+
+    let sdr_p3_narrow = PixelFormat::new(
+        SampleLayout::RGB8,
+        ColorSpace::rgb(
+            Primaries::DisplayP3,
+            Transfer::Srgb,
+            SignalRange::Narrow,
+            AlphaMode::None,
+            None,
+        ),
+    )
+    .unwrap();
+    let sdr_p3_narrow_buf = PixelBuf::new(w, h, sdr_p3_narrow).unwrap();
+    assert_eq!(
+        score(
+            &mut Ssimulacra2,
+            &FrameView::from(sdr_p3_narrow_buf.as_view()),
+            &FrameView::from(sdr_p3_narrow_buf.as_view()),
             EvalOpts::new(),
         )
         .err()
