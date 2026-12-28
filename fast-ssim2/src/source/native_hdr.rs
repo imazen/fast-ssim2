@@ -143,7 +143,7 @@ impl<'a> NativeView<'a> {
                 } else {
                     [ch(px[0]), ch(px[1]), ch(px[2])]
                 };
-                (rgb, self.has_alpha.then(|| a_u8 as f32 * (1.0 / 255.0)))
+                (rgb, self.has_alpha.then_some(a_u8 as f32 * (1.0 / 255.0)))
             }
             SampleType::U16 => {
                 let rd16 = |off: usize| u16::from_ne_bytes([px[off], px[off + 1]]);
@@ -167,7 +167,10 @@ impl<'a> NativeView<'a> {
                 } else {
                     [ch(rd16(0)), ch(rd16(2)), ch(rd16(4))]
                 };
-                (rgb, self.has_alpha.then(|| a_u16 as f32 * (1.0 / 65535.0)))
+                (
+                    rgb,
+                    self.has_alpha.then_some(a_u16 as f32 * (1.0 / 65535.0)),
+                )
             }
             _ => {
                 let rdf = |off: usize| {

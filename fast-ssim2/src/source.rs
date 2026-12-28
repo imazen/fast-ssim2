@@ -899,7 +899,7 @@ pub(crate) fn funnel_nits(slice: &PixelView<'_>) -> Result<NitsInput, Ssimulacra
                     } else {
                         [ch(px[0]), ch(px[1]), ch(px[2])]
                     };
-                    (rgb, has_alpha.then(|| a_u8 as f32 * (1.0 / 255.0)))
+                    (rgb, has_alpha.then_some(a_u8 as f32 * (1.0 / 255.0)))
                 }
                 2 => {
                     let a_u16 = if has_alpha {
@@ -930,7 +930,7 @@ pub(crate) fn funnel_nits(slice: &PixelView<'_>) -> Result<NitsInput, Ssimulacra
                             ch(read_u16(&px[4..])),
                         ]
                     };
-                    (rgb, has_alpha.then(|| a_u16 as f32 * (1.0 / 65535.0)))
+                    (rgb, has_alpha.then_some(a_u16 as f32 * (1.0 / 65535.0)))
                 }
                 _ => {
                     let a_f = if has_alpha {
